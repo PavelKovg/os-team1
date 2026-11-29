@@ -18,7 +18,22 @@
 #include <sys/wait.h>
 #include <fcntl.h>
 
-#define OUT_CAP PROTO_MAX_OUTPUT 
+#define OUT_CAP PROTO_MAX_OUTPUT
+#define SHUTDOWN_MS 1500 
+
+static int parse_int_strict(const char *s, int min_v, int max_v, int *out);
+static void *job_conn_thread(void *arg);
+
+static int wake_fd = -1;
+static void on_signal(int sig)
+{
+    int saved = errno;
+    char b = 1;
+    ssize_t r = write(wake_fd, &b, 1);
+    (void)r;
+    (void)sig;
+    errno = saved;
+} 
 
 enum {R_NONE = 0, R_TIMEOUT, R_CANCEL, R_SHUTDOWN}; //storing a reason why we killed a job 0-no job, 1-timeout, 2-cancel, 3-shutdown
 typedef struct {
@@ -218,31 +233,106 @@ static void send_failure(Worker *link, const char *job_id, const char *msg)
     pthread_mutex_unlock(&link->write_mutex);
 }
 
-static int read_line_checked(int fd, char *buf, size_t cap)
+static int handle_line(Worker *w, char *line)
 {
-    size_t used = 0;
-    if (!buf || cap == 0)
-        return -1;
-    for (;;) {
-        char c;
-        ssize_t n = recv(fd, &c, 1, 0);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        if (n == 0)
-            return -1;
-        if (c == '\n') {
-            if (used > 0 && buf[used - 1] == '\r')
-                --used;
-            buf[used] = '\0';
+    char *fields[PROTO_MAX_FIELDS];
+    size_t len = strlen(line);
+
+    if (len > 0 && line[len - 1] == '\r')
+        line[len - 1] = '\0';
+
+    int count = proto_split_fields(line, fields, PROTO_MAX_FIELDS);
+    if (count < 1)
+        return 0;
+
+    if (count == 4 && strcmp(fields[0], PROTO_MSG_JOB) == 0) {
+        JobArg *jarg = calloc(1, sizeof(*jarg));
+        if (!jarg)
+            return 0;
+
+        int timeout;
+        if (parse_int_strict(fields[2], 1, INT_MAX, &timeout) != 0 ||
+            proto_decode_field(fields[3], jarg->cmd, sizeof(jarg->cmd)) != 0 ||
+            jarg->cmd[0] == '\0') {
+            send_failure(w, fields[1], "worker: bad JOB message\n");
+            free(jarg);
             return 0;
         }
-        if (used + 1 >= cap)
-            return -1;
-        buf[used++] = c;
+        snprintf(jarg->job_id, sizeof(jarg->job_id), "%s", fields[1]);
+        jarg->timeout = timeout;
+        jarg->link = w;
+
+        int slot = -1;
+        pthread_mutex_lock(&w->mu);
+        for (int i = 0; i < w->k; i++) {
+            if (!w->slots[i].active) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= 0) {
+            w->slots[slot].active = 1;
+            w->slots[slot].pgid = 0;
+            w->slots[slot].reason = R_NONE;
+            snprintf(w->slots[slot].id, sizeof(w->slots[slot].id), "%s", jarg->job_id);
+            w->running++;
+        }
+        pthread_mutex_unlock(&w->mu);
+
+        if (slot < 0) {                       
+            send_failure(w, jarg->job_id, "worker: no free slot\n");
+            free(jarg);
+            return 0;
+        }
+        jarg->slot = slot;
+
+        pthread_t tid;
+        if (pthread_create(&tid, NULL, job_conn_thread, jarg) != 0) {
+            pthread_mutex_lock(&w->mu);       
+            w->slots[slot].active = 0;
+            w->running--;
+            pthread_mutex_unlock(&w->mu);
+            send_failure(w, jarg->job_id, "worker: cannot create thread\n");
+            free(jarg);
+        } else {
+            pthread_detach(tid);
+        }
+    } else if (count == 2 && strcmp(fields[0], PROTO_MSG_CANCEL) == 0) {
+        pthread_mutex_lock(&w->mu);
+        for (int i = 0; i < w->k; i++) {
+            if (w->slots[i].active && strcmp(w->slots[i].id, fields[1]) == 0)
+                kill_slot_locked(&w->slots[i], R_CANCEL);
+        }
+        pthread_mutex_unlock(&w->mu);
+    } else if (strcmp(fields[0], PROTO_OK) == 0) {
+        
+    } else if (strcmp(fields[0], PROTO_ERR) == 0) {
+        fprintf(stderr, "worker: server refused us: %s\n", count > 1 ? fields[1] : "?");
+        return 1;
     }
+    return 0;
+}
+
+
+static void shutdown_jobs(Worker *w)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);          
+    until.tv_sec += SHUTDOWN_MS / 1000;
+    until.tv_nsec += (long)(SHUTDOWN_MS % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec++;
+        until.tv_nsec -= 1000000000L;
+    }
+
+    pthread_mutex_lock(&w->mu);
+    for (int i = 0; i < w->k; i++)
+        kill_slot_locked(&w->slots[i], R_SHUTDOWN);
+    while (w->running > 0) {
+        if (pthread_cond_timedwait(&w->idle, &w->mu, &until) == ETIMEDOUT)
+            break;                                  
+    }
+    pthread_mutex_unlock(&w->mu);
 }
 
 static int parse_int_strict(const char *s, int min_v, int max_v, int *out)
@@ -334,15 +424,46 @@ int main(int argc, char **argv)
 
     signal(SIGPIPE, SIG_IGN);
 
+    /* SIGTERM and SIGINT only write one byte into this pipe; the main loop watches it */
+    int selfpipe[2];
+    if (pipe2(selfpipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+        perror("worker: pipe2");
+        return 1;
+    }
+    wake_fd = selfpipe[1];
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+
     int fd = connect_tcp(argv[1], argv[2]);
     if (fd < 0) {
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
         return 3;
     }
-    else {
-    	printf("worker: connected to %s:%s, K=%d\n",argv[1],argv[2],concurrency);
-    	fflush(stdout);
+    printf("worker: connected to %s:%s, K=%d\n", argv[1], argv[2], concurrency);
+    fflush(stdout);
+
+    
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    Worker w;
+    memset(&w, 0, sizeof(w));
+    w.sock_fd = fd;
+    w.k = concurrency;
+    w.slots = calloc((size_t)concurrency, sizeof(Slot));
+    if (!w.slots) {
+        close(fd);
+        return 1;
     }
+    pthread_mutex_init(&w.write_mutex, NULL);
+    pthread_mutex_init(&w.mu, NULL);
+    pthread_cond_init(&w.idle, NULL);
 
     char hello[128];
     int hlen = snprintf(hello, sizeof(hello), "%s|%d\n", PROTO_MSG_WORKER_HELLO, concurrency);
@@ -351,98 +472,61 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    char line[PROTO_MAX_LINE];
-    char *fields[PROTO_MAX_FIELDS];
-    if (read_line_checked(fd, line, sizeof(line)) != 0 ||
-        proto_split_fields(line, fields, PROTO_MAX_FIELDS) != 2 ||
-        strcmp(fields[0], PROTO_OK) != 0 ||
-        strcmp(fields[1], PROTO_WORKER_READY) != 0) {
-        close(fd);
-        return 1;
-    }
+    char in[2 * PROTO_MAX_LINE];          /* bytes received but not yet cut into lines */
+    size_t in_len = 0;
+    int stop = 0;                         /* 1 = signal, 2 = server gone or refused us */
+    struct pollfd pfd[2] = {
+        { .fd = fd,          .events = POLLIN, .revents = 0 },
+        { .fd = selfpipe[0], .events = POLLIN, .revents = 0 },
+    };
 
-	Worker w;
-	memset(&w, 0, sizeof(w));                  /* every field starts as 0 / NULL */
-	w.sock_fd = fd;
-	w.k = concurrency;                         /* use your variable name for K */
-	w.slots = calloc((size_t)concurrency, sizeof(Slot));
-	if (!w.slots) {
-    		close(fd);
-    		return 1;
-	}
-	pthread_mutex_init(&w.write_mutex, NULL);
-	pthread_mutex_init(&w.mu, NULL);
-	pthread_cond_init(&w.idle, NULL);
-
-    for (;;) {
-        if (read_line_checked(fd, line, sizeof(line)) != 0)
+    while (!stop) {
+        if (poll(pfd, 2, -1) < 0) {
+            if (errno == EINTR)
+                continue;
+            stop = 2;
             break;
-
-        int count = proto_split_fields(line, fields, PROTO_MAX_FIELDS);
-        if (count == 4 && strcmp(fields[0], PROTO_MSG_JOB) == 0) {
-	    JobArg *jarg = calloc(1, sizeof(*jarg));
-	    if (!jarg)
-        	continue;
-            int timeout;
-    	    if (parse_int_strict(fields[2], 1, INT_MAX, &timeout) != 0 ||
-	    	proto_decode_field(fields[3], jarg->cmd, sizeof(jarg->cmd)) != 0 ||
-        	jarg->cmd[0] == '\0') {
-        		send_failure(&w, fields[1], "worker: bad JOB message\n");
-        		free(jarg);
-        		continue;
-    		}
-    		snprintf(jarg->job_id, sizeof(jarg->job_id), "%s", fields[1]);   /* copy now: line gets reused */
-    		jarg->timeout = timeout;
-    		jarg->link = &w;
-
-		int slot = -1;
-    		pthread_mutex_lock(&w.mu);
-    		for (int i = 0; i < w.k; i++) {
-        		if (!w.slots[i].active) {
-            			slot = i;
-            			break;
-        		}
-    		}
-    		if (slot >= 0) {
-        		w.slots[slot].active = 1;
-       			w.slots[slot].pgid = 0;
-        		w.slots[slot].reason = R_NONE;
-        		snprintf(w.slots[slot].id, sizeof(w.slots[slot].id), "%s", jarg->job_id);
-        		w.running++;
-    		}
-    		pthread_mutex_unlock(&w.mu);
-
-    		if (slot < 0) {                       /* the server sent more than K */
-        		send_failure(&w, jarg->job_id, "worker: no free slot\n");
-		        free(jarg);
-        		continue;
-    		}
-    		jarg->slot = slot;
-
-		pthread_t tid;
-    		if (pthread_create(&tid, NULL, job_conn_thread, jarg) != 0) {
-        		pthread_mutex_lock(&w.mu);        /* undo the reservation */
-		        w.slots[slot].active = 0;
-		        w.running--;
-		        pthread_mutex_unlock(&w.mu);
-		        send_failure(&w, jarg->job_id, "worker: cannot create thread\n");
-		        free(jarg);
-    		}
-    		else {
-		        pthread_detach(tid);
-    		}
         }
-        else if (count == 2 && strcmp(fields[0], PROTO_MSG_CANCEL) == 0) {
-            pthread_mutex_lock(&w.mu);
-            for (int i = 0; i < w.k; i++) {
-                if (w.slots[i].active && strcmp(w.slots[i].id, fields[1]) == 0)
-                    kill_slot_locked(&w.slots[i], R_CANCEL);
+        if (pfd[1].revents & POLLIN) {    /* SIGTERM or SIGINT */
+            stop = 1;
+            break;
+        }
+        if (pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            ssize_t n = recv(fd, in + in_len, sizeof(in) - in_len, 0);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                stop = 2;
+                break;
             }
-            pthread_mutex_unlock(&w.mu);
+            if (n == 0) {                 /* server closed the connection */
+                stop = 2;
+                break;
+            }
+            in_len += (size_t)n;
+
+            char *start = in;
+            char *nl;
+            while ((nl = memchr(start, '\n', (size_t)(in + in_len - start))) != NULL) {
+                *nl = '\0';
+                if (handle_line(&w, start))
+                    stop = 2;
+                start = nl + 1;
+            }
+            in_len = (size_t)(in + in_len - start);
+            memmove(in, start, in_len);   /* keep a half-received line for next time */
+            if (in_len == sizeof(in))     /* a line longer than we accept */
+                stop = 2;
         }
     }
 
+    if (stop == 1)
+        fprintf(stderr, "worker: signal received, stopping jobs\n");
+    else
+        fprintf(stderr, "worker: server connection lost, stopping jobs\n");
+
+    shutdown_jobs(&w);
     close(fd);
-    return 0;
+    return stop == 1 ? 0 : 1;
 }
 
