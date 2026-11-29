@@ -1,5 +1,5 @@
 
-#include "sheduler_policy3.h"
+#include "scheduler_policy3.h"
 #include <errno.h> // access to standart error codes
 #include <string.h> 
 
