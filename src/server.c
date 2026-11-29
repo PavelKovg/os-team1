@@ -35,6 +35,7 @@ typedef struct JobRecord {
     int exit_code;
     int signal_num;
     int timed_out;
+    int worker_lost;
     char *output;
     size_t output_len;
     int truncated;
@@ -54,6 +55,7 @@ typedef struct WorkerConn {
 typedef struct {
     Scheduler sched;
     int journal_fd;
+    int listen_fd;
     pthread_mutex_t journal_mutex;
     pthread_mutex_t state_mutex;
     pthread_cond_t dispatch_cond;
@@ -61,12 +63,35 @@ typedef struct {
     WorkerConn *workers;
     int team_num;
     int next_job_num;
+    volatile sig_atomic_t running;
 } ServerState;
 
 typedef struct {
     ServerState *srv;
     int conn_fd;
 } ConnArg;
+
+static ServerState *g_srv = NULL;
+
+static void handle_sigterm(int sig)
+{
+    (void)sig;
+    if (g_srv != NULL) {
+        g_srv->running = 0;
+        if (g_srv->listen_fd >= 0) {
+            close(g_srv->listen_fd);
+            g_srv->listen_fd = -1;
+        }
+        pthread_mutex_lock(&g_srv->state_mutex);
+        pthread_cond_broadcast(&g_srv->dispatch_cond);
+        pthread_mutex_unlock(&g_srv->state_mutex);
+    }
+}
+
+static int is_final_state(JobState st)
+{
+    return st == JOB_DONE || st == JOB_KILLED || st == JOB_CANCELLED;
+}
 
 static int send_all(int fd, const void *data, size_t len)
 {
@@ -177,6 +202,20 @@ static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
     return NULL;
 }
 
+static void remove_record_locked(ServerState *srv, JobRecord *target)
+{
+    JobRecord **pp = &srv->records;
+    while (*pp != NULL) {
+        if (*pp == target) {
+            *pp = target->next;
+            free(target->output);
+            free(target);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+}
+
 static WorkerConn *pick_worker_locked(ServerState *srv)
 {
     WorkerConn *best = NULL;
@@ -211,11 +250,16 @@ static void *dispatcher_thread(void *arg)
 {
     ServerState *srv = (ServerState *)arg;
 
-    for (;;) {
+    while (srv->running) {
         pthread_mutex_lock(&srv->state_mutex);
 
-        while (srv->sched.count == 0 || pick_worker_locked(srv) == NULL)
+        while (srv->running && (srv->sched.count == 0 || pick_worker_locked(srv) == NULL))
             pthread_cond_wait(&srv->dispatch_cond, &srv->state_mutex);
+
+        if (!srv->running) {
+            pthread_mutex_unlock(&srv->state_mutex);
+            break;
+        }
 
         WorkerConn *worker = pick_worker_locked(srv);
         Job *sched_job = scheduler_next(&srv->sched);
@@ -234,7 +278,7 @@ static void *dispatcher_thread(void *arg)
         }
 
         char encoded_cmd[PROTO_MAX_LINE];
-        char job_msg[PROTO_MAX_LINE];
+        char job_msg[PROTO_MAX_LINE + 128];
         int n = -1;
         if (proto_encode_field(rec->command, encoded_cmd, sizeof(encoded_cmd)) == 0) {
             n = snprintf(job_msg, sizeof(job_msg), "%s|%s|%d|%s\n",
@@ -242,8 +286,10 @@ static void *dispatcher_thread(void *arg)
         }
 
         if (n <= 0 || (size_t)n >= sizeof(job_msg)) {
-            rec->state = JOB_KILLED;
-            rec->exit_code = 1;
+            if (!is_final_state(rec->state)) {
+                rec->state = JOB_KILLED;
+                rec->exit_code = 1;
+            }
             pthread_mutex_unlock(&srv->state_mutex);
             continue;
         }
@@ -262,12 +308,18 @@ static void *dispatcher_thread(void *arg)
             pthread_mutex_lock(&srv->state_mutex);
             if (rec->state == JOB_RUNNING) {
                 rec->state = JOB_KILLED;
+                rec->worker_lost = 1;
                 rec->exit_code = 1;
+                rec->worker_fd = -1;
+                rec->worker_write_mutex = NULL;
             }
             if (worker->active_jobs > 0)
                 worker->active_jobs--;
             pthread_cond_broadcast(&srv->dispatch_cond);
             pthread_mutex_unlock(&srv->state_mutex);
+        } else {
+            printf("server: dispatched job %s to worker\n", rec->id);
+            fflush(stdout);
         }
     }
     return NULL;
@@ -314,7 +366,10 @@ static void *worker_thread(void *arg)
     if (ok != 0)
         goto cleanup;
 
-    for (;;) {
+    printf("server: worker registered (capacity=%d)\n", w->capacity);
+    fflush(stdout);
+
+    while (srv->running) {
         if (read_line_checked(w->fd, line, sizeof(line)) != 0)
             break;
 
@@ -375,15 +430,17 @@ static void *worker_thread(void *arg)
 
         pthread_mutex_lock(&srv->state_mutex);
         JobRecord *rec = find_record_locked(srv, job_id);
-        if (rec) {
+        if (rec && !is_final_state(rec->state)) {
             free(rec->output);
             rec->output = out_buf;
+            out_buf = NULL;
             rec->output_len = byte_count;
             rec->truncated = (int)trunc_val;
             rec->state = new_state;
             rec->exit_code = exit_code;
             rec->signal_num = sig_num;
             rec->timed_out = timed_out;
+            rec->worker_lost = 0;
             rec->worker_fd = -1;
             rec->worker_write_mutex = NULL;
 
@@ -395,9 +452,11 @@ static void *worker_thread(void *arg)
                 snprintf(jline, sizeof(jline), "KILLED_SIGNAL %s %d", rec->id, rec->signal_num);
             else if (new_state == JOB_CANCELLED)
                 snprintf(jline, sizeof(jline), "CANCEL %s", rec->id);
-        } else {
-            free(out_buf);
+
+            printf("server: job %s finished\n", rec->id);
+            fflush(stdout);
         }
+        free(out_buf);
 
         if (w->active_jobs > 0)
             w->active_jobs--;
@@ -411,8 +470,9 @@ static void *worker_thread(void *arg)
 cleanup:
     pthread_mutex_lock(&srv->state_mutex);
     for (JobRecord *r = srv->records; r != NULL; r = r->next) {
-        if (r->state == JOB_RUNNING && r->worker_fd == w->fd) {
+        if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
             r->state = JOB_KILLED;
+            r->worker_lost = 1;
             r->exit_code = 1;
             r->worker_fd = -1;
             r->worker_write_mutex = NULL;
@@ -472,6 +532,7 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     snprintf(sjob->command, sizeof(sjob->command), "%s", rec->command);
 
     if (scheduler_add(&srv->sched, sjob) != 0) {
+        remove_record_locked(srv, rec);
         pthread_mutex_unlock(&srv->state_mutex);
         free(sjob);
         send_all(fd, "ERR|" PROTO_ERR_INTERNAL "\n", strlen("ERR|" PROTO_ERR_INTERNAL "\n"));
@@ -481,12 +542,15 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     pthread_cond_broadcast(&srv->dispatch_cond);
     pthread_mutex_unlock(&srv->state_mutex);
 
+    printf("server: accepted job %s\n", rec->id);
+    fflush(stdout);
+
     char escaped_cmd[PROTO_MAX_LINE];
     if (proto_encode_field(rec->command, escaped_cmd, sizeof(escaped_cmd)) == 0) {
-        char jline[JOURNAL_LINE];
+        char jline[JOURNAL_LINE + 128];
         int jn = snprintf(jline, sizeof(jline), "SUBMIT %s %d %d %s",
                           rec->id, rec->timeout, rec->priority, escaped_cmd);
-        if (jn > 0 && (size_t)jn < sizeof(jline))
+        if (jn > 0 && (size_t)jn < JOURNAL_LINE)
             srv_log(srv, jline);
     }
 
@@ -528,6 +592,8 @@ static void handle_status(ServerState *srv, int fd, const char *job_id)
             rlen = snprintf(resp, sizeof(resp), "OK|%s|TIMEOUT\n", PROTO_STATE_KILLED);
         else if (rec->signal_num > 0)
             rlen = snprintf(resp, sizeof(resp), "OK|%s|SIGNAL|%d\n", PROTO_STATE_KILLED, rec->signal_num);
+        else if (rec->worker_lost)
+            rlen = snprintf(resp, sizeof(resp), "OK|%s|SIGNAL|9\n", PROTO_STATE_KILLED);
         else
             rlen = snprintf(resp, sizeof(resp), "OK|%s|%d\n", PROTO_STATE_DONE, rec->exit_code);
         break;
@@ -641,17 +707,170 @@ static void handle_fetch(ServerState *srv, int fd, const char *job_id)
     free(copy);
 }
 
-static void *client_thread(void *arg)
+static void *conn_handler_thread(void *arg)
 {
     ConnArg *carg = (ConnArg *)arg;
     ServerState *srv = carg->srv;
     int fd = carg->conn_fd;
     free(carg);
 
+    printf("server: client connected\n");
+    fflush(stdout);
+
     char line[PROTO_MAX_LINE];
     char *fields[PROTO_MAX_FIELDS];
 
     if (read_line_checked(fd, line, sizeof(line)) == 0) {
+        char hello_copy[PROTO_MAX_LINE];
+        snprintf(hello_copy, sizeof(hello_copy), "%s", line);
+        char *hfields[PROTO_MAX_FIELDS];
+        int cap = 0;
+
+        if (proto_split_fields(hello_copy, hfields, PROTO_MAX_FIELDS) == 2 &&
+            strcmp(hfields[0], PROTO_MSG_WORKER_HELLO) == 0 &&
+            parse_int_strict(hfields[1], 1, 256, &cap) == 0) {
+            WorkerConn *w = calloc(1, sizeof(*w));
+            if (!w) {
+                close(fd);
+                return NULL;
+            }
+            w->fd = fd;
+            w->capacity = cap;
+            pthread_mutex_init(&w->write_mutex, NULL);
+
+            pthread_mutex_lock(&srv->state_mutex);
+            w->next = srv->workers;
+            srv->workers = w;
+            pthread_cond_broadcast(&srv->dispatch_cond);
+            pthread_mutex_unlock(&srv->state_mutex);
+
+            pthread_mutex_lock(&w->write_mutex);
+            int ok = send_all(w->fd, "OK|READY\n", 9);
+            pthread_mutex_unlock(&w->write_mutex);
+            if (ok != 0) {
+                pthread_mutex_lock(&srv->state_mutex);
+                remove_worker_locked(srv, w);
+                pthread_mutex_unlock(&srv->state_mutex);
+                return NULL;
+            }
+
+            printf("server: worker registered (capacity=%d)\n", w->capacity);
+            fflush(stdout);
+
+            while (srv->running) {
+                if (read_line_checked(w->fd, line, sizeof(line)) != 0)
+                    break;
+
+                int count = proto_split_fields(line, fields, PROTO_MAX_FIELDS);
+                if (count < 5 || strcmp(fields[0], PROTO_MSG_REPORT) != 0)
+                    break;
+
+                const char *job_id = fields[1];
+                const char *status = fields[2];
+
+                JobState new_state = JOB_DONE;
+                int exit_code = 0, sig_num = 0, timed_out = 0, parsed = 0;
+                size_t byte_count = 0, trunc_val = 0;
+
+                if (strcmp(status, PROTO_STATE_DONE) == 0 && count == 6 &&
+                    parse_int_strict(fields[3], 0, 255, &exit_code) == 0 &&
+                    parse_size_strict(fields[4], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
+                    parse_size_strict(fields[5], 1, &trunc_val) == 0) {
+                    new_state = JOB_DONE;
+                    parsed = 1;
+                } else if (strcmp(status, PROTO_STATE_KILLED) == 0 &&
+                           strcmp(fields[3], "TIMEOUT") == 0 && count == 6 &&
+                           parse_size_strict(fields[4], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
+                           parse_size_strict(fields[5], 1, &trunc_val) == 0) {
+                    new_state = JOB_KILLED;
+                    timed_out = 1;
+                    exit_code = 124;
+                    parsed = 1;
+                } else if (strcmp(status, PROTO_STATE_KILLED) == 0 &&
+                           strcmp(fields[3], "SIGNAL") == 0 && count == 7 &&
+                           parse_int_strict(fields[4], 1, 255, &sig_num) == 0 &&
+                           parse_size_strict(fields[5], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
+                           parse_size_strict(fields[6], 1, &trunc_val) == 0) {
+                    new_state = JOB_KILLED;
+                    exit_code = 128 + sig_num;
+                    parsed = 1;
+                } else if (strcmp(status, PROTO_STATE_CANCELLED) == 0 && count == 5 &&
+                           parse_size_strict(fields[3], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
+                           parse_size_strict(fields[4], 1, &trunc_val) == 0) {
+                    new_state = JOB_CANCELLED;
+                    parsed = 1;
+                }
+
+                if (!parsed)
+                    break;
+
+                char *out_buf = NULL;
+                if (byte_count > 0) {
+                    out_buf = malloc(byte_count);
+                    if (!out_buf || read_exact(w->fd, out_buf, byte_count) != 0) {
+                        free(out_buf);
+                        break;
+                    }
+                }
+
+                char jline[JOURNAL_LINE];
+                jline[0] = '\0';
+
+                pthread_mutex_lock(&srv->state_mutex);
+                JobRecord *rec = find_record_locked(srv, job_id);
+                if (rec && !is_final_state(rec->state)) {
+                    free(rec->output);
+                    rec->output = out_buf;
+                    out_buf = NULL;
+                    rec->output_len = byte_count;
+                    rec->truncated = (int)trunc_val;
+                    rec->state = new_state;
+                    rec->exit_code = exit_code;
+                    rec->signal_num = sig_num;
+                    rec->timed_out = timed_out;
+                    rec->worker_lost = 0;
+                    rec->worker_fd = -1;
+                    rec->worker_write_mutex = NULL;
+
+                    if (new_state == JOB_DONE)
+                        snprintf(jline, sizeof(jline), "DONE %s %d", rec->id, rec->exit_code);
+                    else if (new_state == JOB_KILLED && timed_out)
+                        snprintf(jline, sizeof(jline), "KILLED_TIMEOUT %s", rec->id);
+                    else if (new_state == JOB_KILLED && sig_num > 0)
+                        snprintf(jline, sizeof(jline), "KILLED_SIGNAL %s %d", rec->id, rec->signal_num);
+                    else if (new_state == JOB_CANCELLED)
+                        snprintf(jline, sizeof(jline), "CANCEL %s", rec->id);
+
+                    printf("server: job %s finished\n", rec->id);
+                    fflush(stdout);
+                }
+                free(out_buf);
+
+                if (w->active_jobs > 0)
+                    w->active_jobs--;
+                pthread_cond_broadcast(&srv->dispatch_cond);
+                pthread_mutex_unlock(&srv->state_mutex);
+
+                if (jline[0] != '\0')
+                    srv_log(srv, jline);
+            }
+
+            pthread_mutex_lock(&srv->state_mutex);
+            for (JobRecord *r = srv->records; r != NULL; r = r->next) {
+                if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
+                    r->state = JOB_KILLED;
+                    r->worker_lost = 1;
+                    r->exit_code = 1;
+                    r->worker_fd = -1;
+                    r->worker_write_mutex = NULL;
+                }
+            }
+            remove_worker_locked(srv, w);
+            pthread_cond_broadcast(&srv->dispatch_cond);
+            pthread_mutex_unlock(&srv->state_mutex);
+            return NULL;
+        }
+
         int count = proto_split_fields(line, fields, PROTO_MAX_FIELDS);
         if (count >= 1) {
             if (strcmp(fields[0], PROTO_MSG_SUBMIT) == 0)
@@ -711,6 +930,8 @@ int main(int argc, char **argv)
     srv.team_num = team_num;
     srv.next_job_num = 1;
     srv.journal_fd = -1;
+    srv.listen_fd = -1;
+    srv.running = 1;
 
     if (scheduler_init(&srv.sched) != 0)
         return 1;
@@ -728,31 +949,34 @@ int main(int argc, char **argv)
         close(srv.journal_fd);
         return 1;
     }
+    srv.listen_fd = listen_fd;
+
+    g_srv = &srv;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigterm;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, NULL);
 
     pthread_t disp_tid;
     if (pthread_create(&disp_tid, NULL, dispatcher_thread, &srv) != 0) {
-        close(listen_fd);
+        close(srv.listen_fd);
         close(srv.journal_fd);
         return 1;
     }
     pthread_detach(disp_tid);
 
-    for (;;) {
-        int cfd = accept(listen_fd, NULL, NULL);
+    printf("server: listening on port %d\n", port);
+    fflush(stdout);
+
+    while (srv.running) {
+        int cfd = accept(srv.listen_fd, NULL, NULL);
         if (cfd < 0) {
+            if (!srv.running)
+                break;
             if (errno == EINTR)
                 continue;
             break;
-        }
-
-        char peek_buf[32];
-        ssize_t pn = recv(cfd, peek_buf, sizeof(peek_buf) - 1, MSG_PEEK);
-        int is_worker = 0;
-        if (pn > 0) {
-            peek_buf[pn] = '\0';
-            if (strncmp(peek_buf, PROTO_MSG_WORKER_HELLO "|",
-                        strlen(PROTO_MSG_WORKER_HELLO "|")) == 0)
-                is_worker = 1;
         }
 
         ConnArg *carg = malloc(sizeof(*carg));
@@ -764,7 +988,7 @@ int main(int argc, char **argv)
         carg->conn_fd = cfd;
 
         pthread_t tid;
-        if (pthread_create(&tid, NULL, is_worker ? worker_thread : client_thread, carg) != 0) {
+        if (pthread_create(&tid, NULL, conn_handler_thread, carg) != 0) {
             free(carg);
             close(cfd);
             continue;
@@ -772,7 +996,19 @@ int main(int argc, char **argv)
         pthread_detach(tid);
     }
 
-    close(listen_fd);
+    printf("server: shutting down on SIGTERM\n");
+    fflush(stdout);
+
+    if (srv.listen_fd >= 0) {
+        close(srv.listen_fd);
+        srv.listen_fd = -1;
+    }
+
+    pthread_mutex_lock(&srv.state_mutex);
+    srv.running = 0;
+    pthread_cond_broadcast(&srv.dispatch_cond);
+    pthread_mutex_unlock(&srv.state_mutex);
+
     close(srv.journal_fd);
     return 0;
 }
