@@ -1,7 +1,17 @@
-
 #include "scheduler_policy3.h"
-#include <errno.h> // access to standart error codes
-#include <string.h> 
+#include <errno.h>
+#include <string.h>
+
+#define SCHEDULER_AGING_STEP 1
+#define SCHEDULER_MAX_AGE 1000000
+
+static int effective_timeout(const Job *job)
+{
+    int age = job->age > SCHEDULER_MAX_AGE ? SCHEDULER_MAX_AGE : job->age;
+    int bonus = age * SCHEDULER_AGING_STEP;
+    int eff = job->timeout - bonus;
+    return eff < 1 ? 1 : eff;
+}
 
 int scheduler_init(Scheduler *scheduler)
 {
@@ -45,6 +55,7 @@ int scheduler_add(Scheduler *scheduler, Job *job)
         }
     }
 
+    job->age = 0;
     job->next = NULL;
 
     if (scheduler->tail != NULL)
@@ -81,14 +92,23 @@ Job *scheduler_next(Scheduler *scheduler)
     Job *best = scheduler->head;
     Job *best_prev = NULL;
     Job *prev = NULL;
+    int best_eff = effective_timeout(best);
 
     for (Job *current = scheduler->head; current != NULL;
          current = current->next) {
-        if (current->timeout < best->timeout) {
+        int cur_eff = effective_timeout(current);
+        if (cur_eff < best_eff || (cur_eff == best_eff && current->age > best->age)) {
             best = current;
             best_prev = prev;
+            best_eff = cur_eff;
         }
         prev = current;
+    }
+
+    for (Job *cur = scheduler->head; cur != NULL; cur = cur->next) {
+        if (cur != best && cur->age < SCHEDULER_MAX_AGE) {
+            cur->age++;
+        }
     }
 
     if (best_prev == NULL)
