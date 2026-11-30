@@ -1,13 +1,14 @@
 #ifndef SCHEDULER_H
 #define SCHEDULER_H
 
-#include <pthread.h> // for POSIX threads 
-#include <stddef.h> // for Basic types and limits(Null, size_t)
+#include <pthread.h>
+#include <stddef.h>
 
 typedef struct Job {
     char id[32];
     int timeout;
     int priority;
+    int age;
     char command[4096];
     struct Job *next;
 } Job;
