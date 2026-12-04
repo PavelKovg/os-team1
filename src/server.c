@@ -18,6 +18,7 @@
 #include <sys/types.h>  // Provides system types (such as ssize_t) used by OS and networking calls.
 #include <unistd.h>     // Provides core POSIX system calls, notably close() for closing sockets and file descriptors.
 
+/* Tracks all possible lifecycle states of a job on the server. */
 typedef enum {
     JOB_QUEUED = 0,
     JOB_RUNNING,
@@ -26,6 +27,7 @@ typedef enum {
     JOB_CANCELLED
 } JobState;
 
+/* Stores full server-side info, status, output, and worker link for one job. */
 typedef struct JobRecord {
     char id[32];
     int timeout;
@@ -44,6 +46,7 @@ typedef struct JobRecord {
     struct JobRecord *next;
 } JobRecord;
 
+/* Represents one connected worker, its slot capacity, active load, and write lock. */
 typedef struct WorkerConn {
     int fd;
     int capacity;
@@ -52,6 +55,7 @@ typedef struct WorkerConn {
     struct WorkerConn *next;
 } WorkerConn;
 
+/* Holds shared server state, scheduler, journal, locks, lists, and shutdown flag. */
 typedef struct {
     Scheduler sched;
     int journal_fd;
@@ -66,6 +70,7 @@ typedef struct {
     volatile sig_atomic_t running;
 } ServerState;
 
+/* Passes the server pointer and a newly accepted socket to a handler thread. */
 typedef struct {
     ServerState *srv;
     int conn_fd;
@@ -73,6 +78,7 @@ typedef struct {
 
 static ServerState *g_srv = NULL;
 
+/* Stops the server loop, closes the listening socket, and wakes waiting threads on SIGTERM. */
 static void handle_sigterm(int sig)
 {
     (void)sig;
@@ -88,11 +94,13 @@ static void handle_sigterm(int sig)
     }
 }
 
+/* Checks whether a job is already finished and should not be overwritten. */
 static int is_final_state(JobState st)
 {
     return st == JOB_DONE || st == JOB_KILLED || st == JOB_CANCELLED;
 }
 
+/* Sends all bytes in a buffer over a socket, retrying on EINTR. */
 static int send_all(int fd, const void *data, size_t len)
 {
     const char *p = (const char *)data;
@@ -111,6 +119,7 @@ static int send_all(int fd, const void *data, size_t len)
     return 0;
 }
 
+/* Reads one newline-terminated line safely into buf without overflowing cap. */
 static int read_line_checked(int fd, char *buf, size_t cap)
 {
     size_t used = 0;
@@ -138,6 +147,7 @@ static int read_line_checked(int fd, char *buf, size_t cap)
     }
 }
 
+/* Reads an exact number of raw bytes from a socket, retrying on EINTR. */
 static int read_exact(int fd, void *data, size_t len)
 {
     char *p = (char *)data;
@@ -156,6 +166,7 @@ static int read_exact(int fd, void *data, size_t len)
     return 0;
 }
 
+/* Parses a string as a base-10 integer and checks that it stays within [min_v, max_v]. */
 static int parse_int_strict(const char *s, int min_v, int max_v, int *out)
 {
     char *end = NULL;
@@ -170,6 +181,7 @@ static int parse_int_strict(const char *s, int min_v, int max_v, int *out)
     return 0;
 }
 
+/* Parses a non-negative size string safely up to max_v. */
 static int parse_size_strict(const char *s, size_t max_v, size_t *out)
 {
     char *end = NULL;
@@ -184,6 +196,7 @@ static int parse_size_strict(const char *s, size_t max_v, size_t *out)
     return 0;
 }
 
+/* Writes a line to the journal file in a thread-safe way. */
 static void srv_log(ServerState *srv, const char *line)
 {
     if (!srv || srv->journal_fd < 0 || !line)
@@ -193,6 +206,7 @@ static void srv_log(ServerState *srv, const char *line)
     pthread_mutex_unlock(&srv->journal_mutex);
 }
 
+/* Finds a job record by ID while state_mutex is already locked. */
 static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
 {
     for (JobRecord *r = srv->records; r != NULL; r = r->next) {
@@ -202,6 +216,7 @@ static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
     return NULL;
 }
 
+/* Removes a job record from the list and frees its memory while state_mutex is locked. */
 static void remove_record_locked(ServerState *srv, JobRecord *target)
 {
     JobRecord **pp = &srv->records;
@@ -216,6 +231,7 @@ static void remove_record_locked(ServerState *srv, JobRecord *target)
     }
 }
 
+/* Picks the connected worker with the most free capacity slots while state_mutex is locked. */
 static WorkerConn *pick_worker_locked(ServerState *srv)
 {
     WorkerConn *best = NULL;
@@ -231,6 +247,7 @@ static WorkerConn *pick_worker_locked(ServerState *srv)
     return best;
 }
 
+/* Unlinks a worker, closes its socket, destroys its mutex, and frees its struct. */
 static void remove_worker_locked(ServerState *srv, WorkerConn *w)
 {
     WorkerConn **pp = &srv->workers;
@@ -246,6 +263,7 @@ static void remove_worker_locked(ServerState *srv, WorkerConn *w)
     free(w);
 }
 
+/* Waits for queued jobs and free workers, then sends the next scheduled job to a worker. */
 static void *dispatcher_thread(void *arg)
 {
     ServerState *srv = (ServerState *)arg;
@@ -325,6 +343,7 @@ static void *dispatcher_thread(void *arg)
     return NULL;
 }
 
+/* Handles a dedicated worker connection: handshake, job reports, and disconnect cleanup. */
 static void *worker_thread(void *arg)
 {
     ConnArg *carg = (ConnArg *)arg;
@@ -484,6 +503,7 @@ cleanup:
     return NULL;
 }
 
+/* Validates a SUBMIT command, creates the job, adds it to the scheduler, and logs it. */
 static void handle_submit(ServerState *srv, int fd, char **fields, int count)
 {
     int timeout = 0, priority = 0;
@@ -560,6 +580,7 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
         send_all(fd, resp, (size_t)rlen);
 }
 
+/* Sends the current state of a requested job back to the client. */
 static void handle_status(ServerState *srv, int fd, const char *job_id)
 {
     char resp[128];
@@ -604,6 +625,7 @@ static void handle_status(ServerState *srv, int fd, const char *job_id)
         send_all(fd, resp, (size_t)rlen);
 }
 
+/* Cancels a queued or running job, notifies the worker if running, and logs it. */
 static void handle_cancel(ServerState *srv, int fd, const char *job_id)
 {
     char resp[128];
@@ -664,6 +686,7 @@ static void handle_cancel(ServerState *srv, int fd, const char *job_id)
     send_all(fd, resp, (size_t)rlen);
 }
 
+/* Sends saved output bytes of a finished job to the client. */
 static void handle_fetch(ServerState *srv, int fd, const char *job_id)
 {
     char resp[128];
@@ -707,6 +730,7 @@ static void handle_fetch(ServerState *srv, int fd, const char *job_id)
     free(copy);
 }
 
+/* Serves a new connection either as a worker (after WORKER_HELLO) or as a single client request. */
 static void *conn_handler_thread(void *arg)
 {
     ConnArg *carg = (ConnArg *)arg;
@@ -890,6 +914,7 @@ static void *conn_handler_thread(void *arg)
     return NULL;
 }
 
+/* Creates, binds, and listens on a TCP socket for the given port. */
 static int open_listen_socket(int port)
 {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -912,6 +937,7 @@ static int open_listen_socket(int port)
     return sfd;
 }
 
+/* Starts the server, spawns the dispatcher and connection threads, and cleans up on exit. */
 int main(int argc, char **argv)
 {
     int port = 0, team_num = 1;
