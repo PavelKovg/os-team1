@@ -2,9 +2,12 @@
 #include <errno.h>
 #include <string.h>
 
+/* How much a job's effective timeout drops each time it waits while another job is picked. */
 #define SCHEDULER_AGING_STEP 1
+/* Upper cap on age so age counters stay safe and cannot overflow. */
 #define SCHEDULER_MAX_AGE 1000000
 
+/* Calculates a job's adjusted timeout after subtracting aging bonus, keeping it at least 1. */
 static int effective_timeout(const Job *job)
 {
     int age = job->age > SCHEDULER_MAX_AGE ? SCHEDULER_MAX_AGE : job->age;
@@ -13,6 +16,7 @@ static int effective_timeout(const Job *job)
     return eff < 1 ? 1 : eff;
 }
 
+/* Sets up an empty scheduler queue and initializes its thread lock. */
 int scheduler_init(Scheduler *scheduler)
 {
     if (scheduler == NULL) {
@@ -33,6 +37,7 @@ int scheduler_init(Scheduler *scheduler)
     return 0;
 }
 
+/* Validates and appends a new job to the queue with age set to 0. */
 int scheduler_add(Scheduler *scheduler, Job *job)
 {
     if (scheduler == NULL || job == NULL || job->timeout <= 0 ||
@@ -71,6 +76,7 @@ int scheduler_add(Scheduler *scheduler, Job *job)
     return 0;
 }
 
+/* Picks the best job using shortest effective timeout + aging, ages waiting jobs, and removes the picked job. */
 Job *scheduler_next(Scheduler *scheduler)
 {
     if (scheduler == NULL) {
@@ -127,6 +133,7 @@ Job *scheduler_next(Scheduler *scheduler)
     return best;
 }
 
+/* Finds a queued job by ID, removes it from the queue, and returns it to the caller. */
 Job *scheduler_cancel(Scheduler *scheduler, const char *job_id)
 {
     if (scheduler == NULL || job_id == NULL || job_id[0] == '\0') {
@@ -171,6 +178,7 @@ Job *scheduler_cancel(Scheduler *scheduler, const char *job_id)
     return NULL;
 }
 
+/* Destroys the scheduler's mutex once the queue is completely empty. */
 int scheduler_destroy(Scheduler *scheduler)
 {
     if (scheduler == NULL) {
