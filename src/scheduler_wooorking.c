@@ -3,7 +3,7 @@
 #include <string.h>
 
 /* How much a job's effective timeout drops each time it waits while another job is picked. */
-#define SCHEDULER_AGING_STEP 1
+#define SCHEDULER_AGING_STEP 5
 /* Upper cap on age so age counters stay safe and cannot overflow. */
 #define SCHEDULER_MAX_AGE 1000000
 
