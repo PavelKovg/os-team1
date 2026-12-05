@@ -18,7 +18,8 @@
 #include <sys/types.h>  // Provides system types (such as ssize_t) used by OS and networking calls.
 #include <unistd.h>     // Provides core POSIX system calls, notably close() for closing sockets and file descriptors.
 
-/* Tracks all possible lifecycle states of a job on the server. */
+#define SERVER_AGING_STEP 5
+
 typedef enum {
     JOB_QUEUED = 0,
     JOB_RUNNING,
@@ -27,8 +28,8 @@ typedef enum {
     JOB_CANCELLED
 } JobState;
 
-/* Stores full server-side info, status, output, and worker link for one job. */
 typedef struct JobRecord {
+    /* Keeps server state, result, output, and worker info for one job. */
     char id[32];
     int timeout;
     int priority;
@@ -46,8 +47,8 @@ typedef struct JobRecord {
     struct JobRecord *next;
 } JobRecord;
 
-/* Represents one connected worker, its slot capacity, active load, and write lock. */
 typedef struct WorkerConn {
+    /* Holds a connected worker's socket, slot limit, active count, and write lock. */
     int fd;
     int capacity;
     int active_jobs;
@@ -55,8 +56,8 @@ typedef struct WorkerConn {
     struct WorkerConn *next;
 } WorkerConn;
 
-/* Holds shared server state, scheduler, journal, locks, lists, and shutdown flag. */
 typedef struct {
+    /* Holds shared server data, scheduler, log file, locks, and running flag. */
     Scheduler sched;
     int journal_fd;
     int listen_fd;
@@ -70,17 +71,17 @@ typedef struct {
     volatile sig_atomic_t running;
 } ServerState;
 
-/* Passes the server pointer and a newly accepted socket to a handler thread. */
 typedef struct {
+    /* Passes server pointer and client socket to a connection thread. */
     ServerState *srv;
     int conn_fd;
 } ConnArg;
 
 static ServerState *g_srv = NULL;
 
-/* Stops the server loop, closes the listening socket, and wakes waiting threads on SIGTERM. */
 static void handle_sigterm(int sig)
 {
+    /* Stops the server, closes listen socket, and wakes waiting threads on SIGTERM. */
     (void)sig;
     if (g_srv != NULL) {
         g_srv->running = 0;
@@ -94,15 +95,15 @@ static void handle_sigterm(int sig)
     }
 }
 
-/* Checks whether a job is already finished and should not be overwritten. */
 static int is_final_state(JobState st)
 {
+    /* Returns true if the job already finished and cannot change state again. */
     return st == JOB_DONE || st == JOB_KILLED || st == JOB_CANCELLED;
 }
 
-/* Sends all bytes in a buffer over a socket, retrying on EINTR. */
 static int send_all(int fd, const void *data, size_t len)
 {
+    /* Sends all len bytes over fd, retrying if interrupted by a signal. */
     const char *p = (const char *)data;
     while (len > 0) {
         ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
@@ -119,9 +120,9 @@ static int send_all(int fd, const void *data, size_t len)
     return 0;
 }
 
-/* Reads one newline-terminated line safely into buf without overflowing cap. */
 static int read_line_checked(int fd, char *buf, size_t cap)
 {
+    /* Reads one line up to '\n' into buf, failing cleanly on EOF or overflow. */
     size_t used = 0;
     if (!buf || cap == 0)
         return -1;
@@ -147,9 +148,9 @@ static int read_line_checked(int fd, char *buf, size_t cap)
     }
 }
 
-/* Reads an exact number of raw bytes from a socket, retrying on EINTR. */
 static int read_exact(int fd, void *data, size_t len)
 {
+    /* Reads exact len bytes from fd, retrying if interrupted by a signal. */
     char *p = (char *)data;
     while (len > 0) {
         ssize_t n = recv(fd, p, len, 0);
@@ -166,9 +167,9 @@ static int read_exact(int fd, void *data, size_t len)
     return 0;
 }
 
-/* Parses a string as a base-10 integer and checks that it stays within [min_v, max_v]. */
 static int parse_int_strict(const char *s, int min_v, int max_v, int *out)
 {
+    /* Parses a whole integer from string s and checks it is inside [min_v, max_v]. */
     char *end = NULL;
     long v;
     if (!s || *s == '\0' || !out)
@@ -181,9 +182,9 @@ static int parse_int_strict(const char *s, int min_v, int max_v, int *out)
     return 0;
 }
 
-/* Parses a non-negative size string safely up to max_v. */
 static int parse_size_strict(const char *s, size_t max_v, size_t *out)
 {
+    /* Parses a non-negative size from string s and checks it is not above max_v. */
     char *end = NULL;
     unsigned long long v;
     if (!s || *s == '\0' || *s == '-' || !out)
@@ -196,9 +197,9 @@ static int parse_size_strict(const char *s, size_t max_v, size_t *out)
     return 0;
 }
 
-/* Writes a line to the journal file in a thread-safe way. */
 static void srv_log(ServerState *srv, const char *line)
 {
+    /* Appends one log line to the journal file safely across threads. */
     if (!srv || srv->journal_fd < 0 || !line)
         return;
     pthread_mutex_lock(&srv->journal_mutex);
@@ -206,9 +207,9 @@ static void srv_log(ServerState *srv, const char *line)
     pthread_mutex_unlock(&srv->journal_mutex);
 }
 
-/* Finds a job record by ID while state_mutex is already locked. */
 static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
 {
+    /* Looks up a job record by id while state_mutex is locked. */
     for (JobRecord *r = srv->records; r != NULL; r = r->next) {
         if (strcmp(r->id, job_id) == 0)
             return r;
@@ -216,9 +217,9 @@ static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
     return NULL;
 }
 
-/* Removes a job record from the list and frees its memory while state_mutex is locked. */
 static void remove_record_locked(ServerState *srv, JobRecord *target)
 {
+    /* Removes target job record from the list and frees its memory. */
     JobRecord **pp = &srv->records;
     while (*pp != NULL) {
         if (*pp == target) {
@@ -231,9 +232,9 @@ static void remove_record_locked(ServerState *srv, JobRecord *target)
     }
 }
 
-/* Picks the connected worker with the most free capacity slots while state_mutex is locked. */
 static WorkerConn *pick_worker_locked(ServerState *srv)
 {
+    /* Finds the worker with the most free slots while state_mutex is locked. */
     WorkerConn *best = NULL;
     int best_free = 0;
 
@@ -247,9 +248,9 @@ static WorkerConn *pick_worker_locked(ServerState *srv)
     return best;
 }
 
-/* Unlinks a worker, closes its socket, destroys its mutex, and frees its struct. */
 static void remove_worker_locked(ServerState *srv, WorkerConn *w)
 {
+    /* Removes worker w from the list, closes its socket, and frees its struct. */
     WorkerConn **pp = &srv->workers;
     while (*pp != NULL) {
         if (*pp == w) {
@@ -263,9 +264,25 @@ static void remove_worker_locked(ServerState *srv, WorkerConn *w)
     free(w);
 }
 
-/* Waits for queued jobs and free workers, then sends the next scheduled job to a worker. */
+static void mark_worker_jobs_lost_locked(ServerState *srv, WorkerConn *w)
+{
+    /* Marks running jobs on a lost worker as KILLED if not yet in a final state. */
+    for (JobRecord *r = srv->records; r != NULL; r = r->next) {
+        if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
+            r->state = JOB_KILLED;
+            r->worker_lost = 1;
+            r->exit_code = 1;
+            r->worker_fd = -1;
+            r->worker_write_mutex = NULL;
+            printf("server: job %s killed (worker lost)\n", r->id);
+            fflush(stdout);
+        }
+    }
+}
+
 static void *dispatcher_thread(void *arg)
 {
+    /* Waits for jobs and free workers, then sends the next scheduled job and logs it. */
     ServerState *srv = (ServerState *)arg;
 
     while (srv->running) {
@@ -287,10 +304,15 @@ static void *dispatcher_thread(void *arg)
             continue;
         }
 
+        int job_age = sched_job->age;
+        int eff_timeout = sched_job->timeout - job_age * SERVER_AGING_STEP;
+        if (eff_timeout < 1)
+            eff_timeout = 1;
+
         JobRecord *rec = find_record_locked(srv, sched_job->id);
         free(sched_job);
 
-        if (!rec || rec->state != JOB_QUEUED) {
+        if (!rec || rec->state != JOB_QUEUED || is_final_state(rec->state)) {
             pthread_mutex_unlock(&srv->state_mutex);
             continue;
         }
@@ -307,6 +329,8 @@ static void *dispatcher_thread(void *arg)
             if (!is_final_state(rec->state)) {
                 rec->state = JOB_KILLED;
                 rec->exit_code = 1;
+                rec->worker_fd = -1;
+                rec->worker_write_mutex = NULL;
             }
             pthread_mutex_unlock(&srv->state_mutex);
             continue;
@@ -324,7 +348,7 @@ static void *dispatcher_thread(void *arg)
 
         if (sent != 0) {
             pthread_mutex_lock(&srv->state_mutex);
-            if (rec->state == JOB_RUNNING) {
+            if (rec->state == JOB_RUNNING && !is_final_state(rec->state)) {
                 rec->state = JOB_KILLED;
                 rec->worker_lost = 1;
                 rec->exit_code = 1;
@@ -335,177 +359,20 @@ static void *dispatcher_thread(void *arg)
                 worker->active_jobs--;
             pthread_cond_broadcast(&srv->dispatch_cond);
             pthread_mutex_unlock(&srv->state_mutex);
+            printf("server: failed sending job %s to worker\n", rec->id);
+            fflush(stdout);
         } else {
-            printf("server: dispatched job %s to worker\n", rec->id);
+            printf("server: dispatch job=%s timeout=%d age=%d effective_timeout=%d\n",
+                   rec->id, rec->timeout, job_age, eff_timeout);
             fflush(stdout);
         }
     }
     return NULL;
 }
 
-/* Handles a dedicated worker connection: handshake, job reports, and disconnect cleanup. */
-static void *worker_thread(void *arg)
-{
-    ConnArg *carg = (ConnArg *)arg;
-    ServerState *srv = carg->srv;
-    int fd = carg->conn_fd;
-    free(carg);
-
-    char line[PROTO_MAX_LINE];
-    char *fields[PROTO_MAX_FIELDS];
-    int cap = 0;
-
-    if (read_line_checked(fd, line, sizeof(line)) != 0 ||
-        proto_split_fields(line, fields, PROTO_MAX_FIELDS) != 2 ||
-        strcmp(fields[0], PROTO_MSG_WORKER_HELLO) != 0 ||
-        parse_int_strict(fields[1], 1, 256, &cap) != 0) {
-        send_all(fd, "ERR|BAD_REQUEST\n", 16);
-        close(fd);
-        return NULL;
-    }
-
-    WorkerConn *w = calloc(1, sizeof(*w));
-    if (!w) {
-        close(fd);
-        return NULL;
-    }
-    w->fd = fd;
-    w->capacity = cap;
-    pthread_mutex_init(&w->write_mutex, NULL);
-
-    pthread_mutex_lock(&srv->state_mutex);
-    w->next = srv->workers;
-    srv->workers = w;
-    pthread_cond_broadcast(&srv->dispatch_cond);
-    pthread_mutex_unlock(&srv->state_mutex);
-
-    pthread_mutex_lock(&w->write_mutex);
-    int ok = send_all(w->fd, "OK|READY\n", 9);
-    pthread_mutex_unlock(&w->write_mutex);
-    if (ok != 0)
-        goto cleanup;
-
-    printf("server: worker registered (capacity=%d)\n", w->capacity);
-    fflush(stdout);
-
-    while (srv->running) {
-        if (read_line_checked(w->fd, line, sizeof(line)) != 0)
-            break;
-
-        int count = proto_split_fields(line, fields, PROTO_MAX_FIELDS);
-        if (count < 5 || strcmp(fields[0], PROTO_MSG_REPORT) != 0)
-            break;
-
-        const char *job_id = fields[1];
-        const char *status = fields[2];
-
-        JobState new_state = JOB_DONE;
-        int exit_code = 0, sig_num = 0, timed_out = 0, parsed = 0;
-        size_t byte_count = 0, trunc_val = 0;
-
-        if (strcmp(status, PROTO_STATE_DONE) == 0 && count == 6 &&
-            parse_int_strict(fields[3], 0, 255, &exit_code) == 0 &&
-            parse_size_strict(fields[4], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
-            parse_size_strict(fields[5], 1, &trunc_val) == 0) {
-            new_state = JOB_DONE;
-            parsed = 1;
-        } else if (strcmp(status, PROTO_STATE_KILLED) == 0 &&
-                   strcmp(fields[3], "TIMEOUT") == 0 && count == 6 &&
-                   parse_size_strict(fields[4], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
-                   parse_size_strict(fields[5], 1, &trunc_val) == 0) {
-            new_state = JOB_KILLED;
-            timed_out = 1;
-            exit_code = 124;
-            parsed = 1;
-        } else if (strcmp(status, PROTO_STATE_KILLED) == 0 &&
-                   strcmp(fields[3], "SIGNAL") == 0 && count == 7 &&
-                   parse_int_strict(fields[4], 1, 255, &sig_num) == 0 &&
-                   parse_size_strict(fields[5], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
-                   parse_size_strict(fields[6], 1, &trunc_val) == 0) {
-            new_state = JOB_KILLED;
-            exit_code = 128 + sig_num;
-            parsed = 1;
-        } else if (strcmp(status, PROTO_STATE_CANCELLED) == 0 && count == 5 &&
-                   parse_size_strict(fields[3], PROTO_MAX_OUTPUT, &byte_count) == 0 &&
-                   parse_size_strict(fields[4], 1, &trunc_val) == 0) {
-            new_state = JOB_CANCELLED;
-            parsed = 1;
-        }
-
-        if (!parsed)
-            break;
-
-        char *out_buf = NULL;
-        if (byte_count > 0) {
-            out_buf = malloc(byte_count);
-            if (!out_buf || read_exact(w->fd, out_buf, byte_count) != 0) {
-                free(out_buf);
-                break;
-            }
-        }
-
-        char jline[JOURNAL_LINE];
-        jline[0] = '\0';
-
-        pthread_mutex_lock(&srv->state_mutex);
-        JobRecord *rec = find_record_locked(srv, job_id);
-        if (rec && !is_final_state(rec->state)) {
-            free(rec->output);
-            rec->output = out_buf;
-            out_buf = NULL;
-            rec->output_len = byte_count;
-            rec->truncated = (int)trunc_val;
-            rec->state = new_state;
-            rec->exit_code = exit_code;
-            rec->signal_num = sig_num;
-            rec->timed_out = timed_out;
-            rec->worker_lost = 0;
-            rec->worker_fd = -1;
-            rec->worker_write_mutex = NULL;
-
-            if (new_state == JOB_DONE)
-                snprintf(jline, sizeof(jline), "DONE %s %d", rec->id, rec->exit_code);
-            else if (new_state == JOB_KILLED && timed_out)
-                snprintf(jline, sizeof(jline), "KILLED_TIMEOUT %s", rec->id);
-            else if (new_state == JOB_KILLED && sig_num > 0)
-                snprintf(jline, sizeof(jline), "KILLED_SIGNAL %s %d", rec->id, rec->signal_num);
-            else if (new_state == JOB_CANCELLED)
-                snprintf(jline, sizeof(jline), "CANCEL %s", rec->id);
-
-            printf("server: job %s finished\n", rec->id);
-            fflush(stdout);
-        }
-        free(out_buf);
-
-        if (w->active_jobs > 0)
-            w->active_jobs--;
-        pthread_cond_broadcast(&srv->dispatch_cond);
-        pthread_mutex_unlock(&srv->state_mutex);
-
-        if (jline[0] != '\0')
-            srv_log(srv, jline);
-    }
-
-cleanup:
-    pthread_mutex_lock(&srv->state_mutex);
-    for (JobRecord *r = srv->records; r != NULL; r = r->next) {
-        if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
-            r->state = JOB_KILLED;
-            r->worker_lost = 1;
-            r->exit_code = 1;
-            r->worker_fd = -1;
-            r->worker_write_mutex = NULL;
-        }
-    }
-    remove_worker_locked(srv, w);
-    pthread_cond_broadcast(&srv->dispatch_cond);
-    pthread_mutex_unlock(&srv->state_mutex);
-    return NULL;
-}
-
-/* Validates a SUBMIT command, creates the job, adds it to the scheduler, and logs it. */
 static void handle_submit(ServerState *srv, int fd, char **fields, int count)
 {
+    /* Checks submit fields, creates a job, queues it in the scheduler, and cleans up on error. */
     int timeout = 0, priority = 0;
     char decoded_cmd[4096];
 
@@ -555,6 +422,8 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
         remove_record_locked(srv, rec);
         pthread_mutex_unlock(&srv->state_mutex);
         free(sjob);
+        printf("server: scheduler_add failed, removed job record\n");
+        fflush(stdout);
         send_all(fd, "ERR|" PROTO_ERR_INTERNAL "\n", strlen("ERR|" PROTO_ERR_INTERNAL "\n"));
         return;
     }
@@ -580,9 +449,9 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
         send_all(fd, resp, (size_t)rlen);
 }
 
-/* Sends the current state of a requested job back to the client. */
 static void handle_status(ServerState *srv, int fd, const char *job_id)
 {
+    /* Looks up job_id and sends its current state back to the client. */
     char resp[128];
     int rlen = 0;
 
@@ -625,9 +494,9 @@ static void handle_status(ServerState *srv, int fd, const char *job_id)
         send_all(fd, resp, (size_t)rlen);
 }
 
-/* Cancels a queued or running job, notifies the worker if running, and logs it. */
 static void handle_cancel(ServerState *srv, int fd, const char *job_id)
 {
+    /* Cancels a non-final queued or running job, notifies worker if running, and logs it. */
     char resp[128];
     int rlen = 0;
 
@@ -640,10 +509,20 @@ static void handle_cancel(ServerState *srv, int fd, const char *job_id)
         return;
     }
 
+    if (is_final_state(rec->state)) {
+        pthread_mutex_unlock(&srv->state_mutex);
+        rlen = snprintf(resp, sizeof(resp), "OK|ALREADY_FINISHED\n");
+        send_all(fd, resp, (size_t)rlen);
+        return;
+    }
+
     if (rec->state == JOB_QUEUED) {
         free(scheduler_cancel(&srv->sched, job_id));
         rec->state = JOB_CANCELLED;
         pthread_mutex_unlock(&srv->state_mutex);
+
+        printf("server: cancelled queued job %s\n", job_id);
+        fflush(stdout);
 
         char jline[128];
         if (snprintf(jline, sizeof(jline), "CANCEL %s", job_id) > 0)
@@ -661,6 +540,9 @@ static void handle_cancel(ServerState *srv, int fd, const char *job_id)
         rec->worker_fd = -1;
         rec->worker_write_mutex = NULL;
         pthread_mutex_unlock(&srv->state_mutex);
+
+        printf("server: cancelled running job %s\n", job_id);
+        fflush(stdout);
 
         if (wfd >= 0 && wmut) {
             char cmsg[128];
@@ -686,9 +568,9 @@ static void handle_cancel(ServerState *srv, int fd, const char *job_id)
     send_all(fd, resp, (size_t)rlen);
 }
 
-/* Sends saved output bytes of a finished job to the client. */
 static void handle_fetch(ServerState *srv, int fd, const char *job_id)
 {
+    /* Sends the saved output of a finished job to the client. */
     char resp[128];
     int rlen;
 
@@ -730,9 +612,9 @@ static void handle_fetch(ServerState *srv, int fd, const char *job_id)
     free(copy);
 }
 
-/* Serves a new connection either as a worker (after WORKER_HELLO) or as a single client request. */
 static void *conn_handler_thread(void *arg)
 {
+    /* Handles one connection as a worker stream or as a client command. */
     ConnArg *carg = (ConnArg *)arg;
     ServerState *srv = carg->srv;
     int fd = carg->conn_fd;
@@ -773,7 +655,9 @@ static void *conn_handler_thread(void *arg)
             pthread_mutex_unlock(&w->write_mutex);
             if (ok != 0) {
                 pthread_mutex_lock(&srv->state_mutex);
+                mark_worker_jobs_lost_locked(srv, w);
                 remove_worker_locked(srv, w);
+                pthread_cond_broadcast(&srv->dispatch_cond);
                 pthread_mutex_unlock(&srv->state_mutex);
                 return NULL;
             }
@@ -880,15 +764,7 @@ static void *conn_handler_thread(void *arg)
             }
 
             pthread_mutex_lock(&srv->state_mutex);
-            for (JobRecord *r = srv->records; r != NULL; r = r->next) {
-                if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
-                    r->state = JOB_KILLED;
-                    r->worker_lost = 1;
-                    r->exit_code = 1;
-                    r->worker_fd = -1;
-                    r->worker_write_mutex = NULL;
-                }
-            }
+            mark_worker_jobs_lost_locked(srv, w);
             remove_worker_locked(srv, w);
             pthread_cond_broadcast(&srv->dispatch_cond);
             pthread_mutex_unlock(&srv->state_mutex);
@@ -910,13 +786,15 @@ static void *conn_handler_thread(void *arg)
         }
     }
 
+    printf("server: client disconnected\n");
+    fflush(stdout);
     close(fd);
     return NULL;
 }
 
-/* Creates, binds, and listens on a TCP socket for the given port. */
 static int open_listen_socket(int port)
 {
+    /* Opens, binds, and listens on a TCP socket for port. */
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0)
         return -1;
@@ -937,9 +815,9 @@ static int open_listen_socket(int port)
     return sfd;
 }
 
-/* Starts the server, spawns the dispatcher and connection threads, and cleans up on exit. */
 int main(int argc, char **argv)
 {
+    /* Starts the server, accepts connections, and cleans up on shutdown. */
     int port = 0, team_num = 1;
 
     if (argc < 2 || argc > 3 ||
