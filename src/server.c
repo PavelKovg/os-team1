@@ -6,6 +6,8 @@
 
 #include <arpa/inet.h> // Provides byte-order conversion helpers (htonl, htons) between host and network byte order.
 #include <errno.h> 
+#include <fcntl.h>     // [DURABILITY] open() flags for the out/<id>.txt files.
+#include <sys/stat.h>  // [DURABILITY] mkdir() for the out/ directory.
 #include <limits.h> // Provides integer range limits for strict numeric validation
 #include <netinet/in.h> // Provides IPv4/IPv6 address structures and constants
 #include <pthread.h>
@@ -19,6 +21,27 @@
 #include <unistd.h>     // Provides core POSIX system calls, notably close() for closing sockets and file descriptors.
 
 #define SERVER_AGING_STEP 5
+
+/* ====================================================================
+ * [DURABILITY] Part 2: what was added to this file, and where.
+ * Search for "[DURABILITY]" to find every line added or changed.
+ *
+ * The rule:  1. write the journal line (jobs.log)   2. change the table
+ *            3. answer the client.  All under state_mutex.
+ *
+ *   - job_set_state_locked()  the ONE function that changes a job's state;
+ *                             it writes the journal line first
+ *   - save_output()           saves out/<id>.txt BEFORE the DONE line
+ *   - load_output()           reads out/<id>.txt back after a restart
+ *   - recover_from_journal()  replay of jobs.log at start (before listen)
+ *   - handle_submit()         SUBMIT line written before the id is sent
+ *   - handle_cancel()         CANCEL line written before the change
+ *   - worker REPORT handling  output file, then journal line, then table
+ *   - dispatcher / lost jobs  state changes go through job_set_state_locked
+ *   - worker registration     OK|READY is sent before the worker is registered
+ *   - main()                  mkdir out/, replay, then journal_open
+ * Removed: srv_log() and remove_record_locked() (no longer needed).
+ * ==================================================================== */
 
 typedef enum {
     JOB_QUEUED = 0,
@@ -197,16 +220,6 @@ static int parse_size_strict(const char *s, size_t max_v, size_t *out)
     return 0;
 }
 
-static void srv_log(ServerState *srv, const char *line)
-{
-    /* Appends one log line to the journal file safely across threads. */
-    if (!srv || srv->journal_fd < 0 || !line)
-        return;
-    pthread_mutex_lock(&srv->journal_mutex);
-    journal_append(srv->journal_fd, line);
-    pthread_mutex_unlock(&srv->journal_mutex);
-}
-
 static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
 {
     /* Looks up a job record by id while state_mutex is locked. */
@@ -215,21 +228,6 @@ static JobRecord *find_record_locked(ServerState *srv, const char *job_id)
             return r;
     }
     return NULL;
-}
-
-static void remove_record_locked(ServerState *srv, JobRecord *target)
-{
-    /* Removes target job record from the list and frees its memory. */
-    JobRecord **pp = &srv->records;
-    while (*pp != NULL) {
-        if (*pp == target) {
-            *pp = target->next;
-            free(target->output);
-            free(target);
-            return;
-        }
-        pp = &(*pp)->next;
-    }
 }
 
 static WorkerConn *pick_worker_locked(ServerState *srv)
@@ -264,14 +262,193 @@ static void remove_worker_locked(ServerState *srv, WorkerConn *w)
     free(w);
 }
 
+/* ------------------------------------------------------------------ */
+/* [DURABILITY] the one state function, the output files, the replay. */
+/* ------------------------------------------------------------------ */
+
+/* [DURABILITY] THE one place where a job's state changes. The caller holds state_mutex.
+ * Order: 1. the journal line is written   2. the table is changed.
+ * The caller answers the client only after this returns.
+ * Returns 0, or -1 if the journal write failed (nothing was changed). */
+static int job_set_state_locked(ServerState *srv, JobRecord *rec, JobState st,
+                                int exit_code, int sig_num, int timed_out)
+{
+    char line[JOURNAL_LINE];
+
+    line[0] = '\0';
+    if (st == JOB_DONE)
+        snprintf(line, sizeof(line), "DONE %s %d", rec->id, exit_code);
+    else if (st == JOB_KILLED && timed_out)
+        snprintf(line, sizeof(line), "KILLED_TIMEOUT %s", rec->id);
+    else if (st == JOB_KILLED && sig_num > 0)
+        snprintf(line, sizeof(line), "KILLED_SIGNAL %s %d", rec->id, sig_num);
+    else if (st == JOB_CANCELLED)
+        snprintf(line, sizeof(line), "CANCEL %s", rec->id);
+    /* QUEUED, RUNNING and "lost with its worker" are not journalled: after
+     * a restart such a job is simply QUEUED again. */
+
+    if (line[0] != '\0' && journal_append(srv->journal_fd, line) != 0)
+        return -1;
+
+    rec->state = st;
+    rec->exit_code = exit_code;
+    rec->signal_num = sig_num;
+    rec->timed_out = timed_out;
+    return 0;
+}
+
+/* [DURABILITY] One file per job, out/<id>.txt. Written (and fsync'ed) BEFORE the job is
+ * journalled as finished, so that fetch still works after a restart. */
+static void save_output(const char *id, const char *data, size_t len)
+{
+    char path[64];
+    int fd;
+
+    if (data == NULL || len == 0)
+        return;
+    mkdir("out", 0755);                      /* "already exists" is fine */
+    snprintf(path, sizeof(path), "out/%s.txt", id);
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "server: cannot write %s\n", path);
+        return;
+    }
+    while (len > 0) {
+        ssize_t w = write(fd, data, len);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        data += w;
+        len -= (size_t)w;
+    }
+    fsync(fd);
+    close(fd);
+}
+
+/* [DURABILITY] After a restart: reads out/<id>.txt back into the record, so fetch works. */
+static void load_output(JobRecord *rec)
+{
+    char path[64];
+    char *buf;
+    size_t got = 0;
+    int fd;
+
+    snprintf(path, sizeof(path), "out/%s.txt", rec->id);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return;                              /* no file = empty output */
+    buf = malloc(PROTO_MAX_OUTPUT);
+    while (buf != NULL && got < PROTO_MAX_OUTPUT) {
+        ssize_t r = read(fd, buf + got, PROTO_MAX_OUTPUT - got);
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            break;
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got == 0) {
+        free(buf);
+        return;
+    }
+    rec->output = buf;
+    rec->output_len = got;
+}
+
+/* [DURABILITY] At start, BEFORE the journal is opened for adding and before listen():
+ * read jobs.log from the top and repeat every line. Nothing is written to
+ * the journal here (replay only changes the table). A line that is not
+ * understood is skipped. A job that was RUNNING has no later line, so it
+ * is QUEUED again, as the assignment asks. */
+static void recover_from_journal(ServerState *srv)
+{
+    char line[JOURNAL_LINE];
+    int r = journal_read_open("jobs.log");   /* -1 = no journal yet: fine */
+
+    while (journal_next(r, line, sizeof(line)) == 1) {
+        char kind[32], id[32];
+        int a = 0;
+
+        if (sscanf(line, "%31s %31s", kind, id) != 2)
+            continue;
+        if (strcmp(kind, "SUBMIT") == 0) {
+            int timeout, prio, team, num, off = 0;
+            JobRecord *rec;
+            Job *sjob;
+
+            if (sscanf(line, "SUBMIT %31s %d %d %n", id, &timeout, &prio, &off) != 3 || off == 0)
+                continue;
+            if (sscanf(id, "T%d-%d", &team, &num) != 2 || find_record_locked(srv, id) != NULL)
+                continue;
+            rec = calloc(1, sizeof(*rec));
+            sjob = calloc(1, sizeof(*sjob));
+            if (!rec || !sjob ||
+                proto_decode_field(line + off, rec->command, sizeof(rec->command)) != 0) {
+                free(rec);
+                free(sjob);
+                continue;
+            }
+            snprintf(rec->id, sizeof(rec->id), "%s", id);
+            rec->timeout = timeout;
+            rec->priority = prio;
+            rec->state = JOB_QUEUED;
+            rec->worker_fd = -1;
+            rec->next = srv->records;
+            srv->records = rec;
+
+            snprintf(sjob->id, sizeof(sjob->id), "%s", id);
+            sjob->timeout = timeout;
+            sjob->priority = prio;
+            snprintf(sjob->command, sizeof(sjob->command), "%s", rec->command);
+            if (scheduler_add(&srv->sched, sjob) != 0)
+                free(sjob);
+
+            /* new ids continue after the old ones: an id is never issued twice */
+            if (team == srv->team_num && num >= srv->next_job_num)
+                srv->next_job_num = num + 1;
+        } else {
+            JobRecord *rec = find_record_locked(srv, id);
+
+            if (rec == NULL)
+                continue;
+            if (strcmp(kind, "DONE") == 0 && sscanf(line, "DONE %*s %d", &a) == 1) {
+                rec->state = JOB_DONE;
+                rec->exit_code = a;
+            } else if (strcmp(kind, "KILLED_TIMEOUT") == 0) {
+                rec->state = JOB_KILLED;
+                rec->timed_out = 1;
+                rec->exit_code = 124;
+            } else if (strcmp(kind, "KILLED_SIGNAL") == 0 &&
+                       sscanf(line, "KILLED_SIGNAL %*s %d", &a) == 1) {
+                rec->state = JOB_KILLED;
+                rec->signal_num = a;
+                rec->exit_code = 128 + a;
+            } else if (strcmp(kind, "CANCEL") == 0) {
+                rec->state = JOB_CANCELLED;
+            } else {
+                continue;
+            }
+            free(scheduler_cancel(&srv->sched, id));   /* it no longer waits */
+        }
+    }
+    journal_read_close(r);
+
+    for (JobRecord *rec = srv->records; rec != NULL; rec = rec->next) {
+        if (is_final_state(rec->state))
+            load_output(rec);
+    }
+}
+
 static void mark_worker_jobs_lost_locked(ServerState *srv, WorkerConn *w)
 {
     /* Marks running jobs on a lost worker as KILLED if not yet in a final state. */
     for (JobRecord *r = srv->records; r != NULL; r = r->next) {
         if (r->state == JOB_RUNNING && r->worker_fd == w->fd && !is_final_state(r->state)) {
-            r->state = JOB_KILLED;
+            /* [DURABILITY] was: r->state = JOB_KILLED; r->exit_code = 1;  (now one function) */
+            job_set_state_locked(srv, r, JOB_KILLED, 1, 0, 0);
             r->worker_lost = 1;
-            r->exit_code = 1;
             r->worker_fd = -1;
             r->worker_write_mutex = NULL;
             printf("server: job %s killed (worker lost)\n", r->id);
@@ -326,17 +503,17 @@ static void *dispatcher_thread(void *arg)
         }
 
         if (n <= 0 || (size_t)n >= sizeof(job_msg)) {
-            if (!is_final_state(rec->state)) {
-                rec->state = JOB_KILLED;
-                rec->exit_code = 1;
-                rec->worker_fd = -1;
-                rec->worker_write_mutex = NULL;
-            }
+            /* [DURABILITY] was: rec->state = JOB_KILLED; rec->exit_code = 1;  (now one function) */
+            job_set_state_locked(srv, rec, JOB_KILLED, 1, 0, 0);
+            rec->worker_fd = -1;
+            rec->worker_write_mutex = NULL;
             pthread_mutex_unlock(&srv->state_mutex);
             continue;
         }
 
-        rec->state = JOB_RUNNING;
+        /* [DURABILITY] was: rec->state = JOB_RUNNING;  RUNNING is not journalled on purpose:
+         * after a restart this job is QUEUED again and runs from the start. */
+        job_set_state_locked(srv, rec, JOB_RUNNING, 0, 0, 0);
         rec->worker_fd = worker->fd;
         rec->worker_write_mutex = &worker->write_mutex;
         worker->active_jobs++;
@@ -349,9 +526,9 @@ static void *dispatcher_thread(void *arg)
         if (sent != 0) {
             pthread_mutex_lock(&srv->state_mutex);
             if (rec->state == JOB_RUNNING && !is_final_state(rec->state)) {
-                rec->state = JOB_KILLED;
+                /* [DURABILITY] was: rec->state = JOB_KILLED; rec->exit_code = 1;  (now one function) */
+                job_set_state_locked(srv, rec, JOB_KILLED, 1, 0, 0);
                 rec->worker_lost = 1;
-                rec->exit_code = 1;
                 rec->worker_fd = -1;
                 rec->worker_write_mutex = NULL;
             }
@@ -375,6 +552,7 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     /* Checks submit fields, creates a job, queues it in the scheduler, and cleans up on error. */
     int timeout = 0, priority = 0;
     char decoded_cmd[4096];
+    char escaped_cmd[PROTO_MAX_LINE];   /* [DURABILITY] the command as written in the journal line */
 
     if (count != 4) {
         send_all(fd, "ERR|" PROTO_ERR_BAD_REQUEST "\n", strlen("ERR|" PROTO_ERR_BAD_REQUEST "\n"));
@@ -388,7 +566,8 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
         send_all(fd, "ERR|" PROTO_ERR_BAD_PRIORITY "\n", strlen("ERR|" PROTO_ERR_BAD_PRIORITY "\n"));
         return;
     }
-    if (proto_decode_field(fields[3], decoded_cmd, sizeof(decoded_cmd)) != 0 || decoded_cmd[0] == '\0') {
+    if (proto_decode_field(fields[3], decoded_cmd, sizeof(decoded_cmd)) != 0 || decoded_cmd[0] == '\0' ||
+        proto_encode_field(decoded_cmd, escaped_cmd, sizeof(escaped_cmd)) != 0) {
         send_all(fd, "ERR|" PROTO_ERR_BAD_REQUEST "\n", strlen("ERR|" PROTO_ERR_BAD_REQUEST "\n"));
         return;
     }
@@ -403,13 +582,29 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     }
 
     pthread_mutex_lock(&srv->state_mutex);
-    int num = srv->next_job_num++;
-    snprintf(rec->id, sizeof(rec->id), "T%d-%d", srv->team_num, num);
+    /* [DURABILITY] was: next_job_num++ here. Now the counter moves only after the SUBMIT line is safe. */
+    snprintf(rec->id, sizeof(rec->id), "T%d-%d", srv->team_num, srv->next_job_num);
     rec->timeout = timeout;
     rec->priority = priority;
     snprintf(rec->command, sizeof(rec->command), "%s", decoded_cmd);
     rec->state = JOB_QUEUED;
     rec->worker_fd = -1;
+
+    /* [DURABILITY] 1. write first: the SUBMIT line is on the disk before the id exists for anybody.
+     * (was: written AFTER the table was changed and the mutex released) */
+    char jline[JOURNAL_LINE + 128];
+    int jn = snprintf(jline, sizeof(jline), "SUBMIT %s %d %d %s",
+                      rec->id, rec->timeout, rec->priority, escaped_cmd);
+    if (jn <= 0 || (size_t)jn >= JOURNAL_LINE || journal_append(srv->journal_fd, jline) != 0) {
+        pthread_mutex_unlock(&srv->state_mutex);
+        free(rec);
+        free(sjob);
+        send_all(fd, "ERR|" PROTO_ERR_INTERNAL "\n", strlen("ERR|" PROTO_ERR_INTERNAL "\n"));
+        return;
+    }
+    srv->next_job_num++;                      /* this id is used up for good */
+
+    /* [DURABILITY] 2. then change the table */
     rec->next = srv->records;
     srv->records = rec;
 
@@ -419,10 +614,12 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     snprintf(sjob->command, sizeof(sjob->command), "%s", rec->command);
 
     if (scheduler_add(&srv->sched, sjob) != 0) {
-        remove_record_locked(srv, rec);
+        /* [DURABILITY] the SUBMIT line is already on the disk, so cancel the job in the journal too
+         * (was: remove_record_locked) */
+        job_set_state_locked(srv, rec, JOB_CANCELLED, 0, 0, 0);
         pthread_mutex_unlock(&srv->state_mutex);
         free(sjob);
-        printf("server: scheduler_add failed, removed job record\n");
+        printf("server: scheduler_add failed, job %s cancelled\n", rec->id);
         fflush(stdout);
         send_all(fd, "ERR|" PROTO_ERR_INTERNAL "\n", strlen("ERR|" PROTO_ERR_INTERNAL "\n"));
         return;
@@ -434,15 +631,7 @@ static void handle_submit(ServerState *srv, int fd, char **fields, int count)
     printf("server: accepted job %s\n", rec->id);
     fflush(stdout);
 
-    char escaped_cmd[PROTO_MAX_LINE];
-    if (proto_encode_field(rec->command, escaped_cmd, sizeof(escaped_cmd)) == 0) {
-        char jline[JOURNAL_LINE + 128];
-        int jn = snprintf(jline, sizeof(jline), "SUBMIT %s %d %d %s",
-                          rec->id, rec->timeout, rec->priority, escaped_cmd);
-        if (jn > 0 && (size_t)jn < JOURNAL_LINE)
-            srv_log(srv, jline);
-    }
-
+    /* [DURABILITY] 3. then answer: the job is already in jobs.log */
     char resp[128];
     int rlen = snprintf(resp, sizeof(resp), "OK|%s\n", rec->id);
     if (rlen > 0)
@@ -496,7 +685,8 @@ static void handle_status(ServerState *srv, int fd, const char *job_id)
 
 static void handle_cancel(ServerState *srv, int fd, const char *job_id)
 {
-    /* Cancels a non-final queued or running job, notifies worker if running, and logs it. */
+    /* [DURABILITY] Cancels a non-final queued or running job (journal line first), notifies the worker if running.
+     * (was: the state was changed first and the CANCEL line written after the mutex was released) */
     char resp[128];
     int rlen = 0;
 
@@ -516,55 +706,39 @@ static void handle_cancel(ServerState *srv, int fd, const char *job_id)
         return;
     }
 
-    if (rec->state == JOB_QUEUED) {
-        free(scheduler_cancel(&srv->sched, job_id));
-        rec->state = JOB_CANCELLED;
+    int was_running = (rec->state == JOB_RUNNING);
+    int wfd = rec->worker_fd;
+    pthread_mutex_t *wmut = rec->worker_write_mutex;
+
+    /* [DURABILITY] write first: the CANCEL line, then the change */
+    if (job_set_state_locked(srv, rec, JOB_CANCELLED, 0, 0, 0) != 0) {
         pthread_mutex_unlock(&srv->state_mutex);
-
-        printf("server: cancelled queued job %s\n", job_id);
-        fflush(stdout);
-
-        char jline[128];
-        if (snprintf(jline, sizeof(jline), "CANCEL %s", job_id) > 0)
-            srv_log(srv, jline);
-
-        rlen = snprintf(resp, sizeof(resp), "OK|CANCELLED\n");
+        rlen = snprintf(resp, sizeof(resp), "ERR|%s\n", PROTO_ERR_INTERNAL);
         send_all(fd, resp, (size_t)rlen);
         return;
     }
-
-    if (rec->state == JOB_RUNNING) {
-        int wfd = rec->worker_fd;
-        pthread_mutex_t *wmut = rec->worker_write_mutex;
-        rec->state = JOB_CANCELLED;
+    if (was_running) {
         rec->worker_fd = -1;
         rec->worker_write_mutex = NULL;
-        pthread_mutex_unlock(&srv->state_mutex);
+    } else {
+        free(scheduler_cancel(&srv->sched, job_id));
+    }
+    pthread_mutex_unlock(&srv->state_mutex);
 
-        printf("server: cancelled running job %s\n", job_id);
-        fflush(stdout);
+    printf("server: cancelled %s job %s\n", was_running ? "running" : "queued", job_id);
+    fflush(stdout);
 
-        if (wfd >= 0 && wmut) {
-            char cmsg[128];
-            int clen = snprintf(cmsg, sizeof(cmsg), "%s|%s\n", PROTO_MSG_CANCEL, job_id);
-            if (clen > 0) {
-                pthread_mutex_lock(wmut);
-                send_all(wfd, cmsg, (size_t)clen);
-                pthread_mutex_unlock(wmut);
-            }
+    if (was_running && wfd >= 0 && wmut) {
+        char cmsg[128];
+        int clen = snprintf(cmsg, sizeof(cmsg), "%s|%s\n", PROTO_MSG_CANCEL, job_id);
+        if (clen > 0) {
+            pthread_mutex_lock(wmut);
+            send_all(wfd, cmsg, (size_t)clen);
+            pthread_mutex_unlock(wmut);
         }
-
-        char jline[128];
-        if (snprintf(jline, sizeof(jline), "CANCEL %s", job_id) > 0)
-            srv_log(srv, jline);
-
-        rlen = snprintf(resp, sizeof(resp), "OK|CANCELLED\n");
-        send_all(fd, resp, (size_t)rlen);
-        return;
     }
 
-    pthread_mutex_unlock(&srv->state_mutex);
-    rlen = snprintf(resp, sizeof(resp), "OK|ALREADY_FINISHED\n");
+    rlen = snprintf(resp, sizeof(resp), "OK|CANCELLED\n");
     send_all(fd, resp, (size_t)rlen);
 }
 
@@ -644,23 +818,20 @@ static void *conn_handler_thread(void *arg)
             w->capacity = cap;
             pthread_mutex_init(&w->write_mutex, NULL);
 
+            /* [DURABILITY] (order fixed) READY first, THEN register: otherwise the dispatcher can send
+             * a JOB before the worker has seen OK|READY */
+            if (send_all(w->fd, "OK|READY\n", 9) != 0) {
+                close(fd);
+                pthread_mutex_destroy(&w->write_mutex);
+                free(w);
+                return NULL;
+            }
+
             pthread_mutex_lock(&srv->state_mutex);
             w->next = srv->workers;
             srv->workers = w;
             pthread_cond_broadcast(&srv->dispatch_cond);
             pthread_mutex_unlock(&srv->state_mutex);
-
-            pthread_mutex_lock(&w->write_mutex);
-            int ok = send_all(w->fd, "OK|READY\n", 9);
-            pthread_mutex_unlock(&w->write_mutex);
-            if (ok != 0) {
-                pthread_mutex_lock(&srv->state_mutex);
-                mark_worker_jobs_lost_locked(srv, w);
-                remove_worker_locked(srv, w);
-                pthread_cond_broadcast(&srv->dispatch_cond);
-                pthread_mutex_unlock(&srv->state_mutex);
-                return NULL;
-            }
 
             printf("server: worker registered (capacity=%d)\n", w->capacity);
             fflush(stdout);
@@ -721,36 +892,26 @@ static void *conn_handler_thread(void *arg)
                     }
                 }
 
-                char jline[JOURNAL_LINE];
-                jline[0] = '\0';
-
                 pthread_mutex_lock(&srv->state_mutex);
                 JobRecord *rec = find_record_locked(srv, job_id);
                 if (rec && !is_final_state(rec->state)) {
-                    free(rec->output);
-                    rec->output = out_buf;
-                    out_buf = NULL;
-                    rec->output_len = byte_count;
-                    rec->truncated = (int)trunc_val;
-                    rec->state = new_state;
-                    rec->exit_code = exit_code;
-                    rec->signal_num = sig_num;
-                    rec->timed_out = timed_out;
-                    rec->worker_lost = 0;
-                    rec->worker_fd = -1;
-                    rec->worker_write_mutex = NULL;
+                    /* [DURABILITY] was: change the table, unlock, and only THEN srv_log() (wrong order).
+                     * Now, still under state_mutex: 1. output file, 2. journal line, then the table. */
+                    save_output(rec->id, out_buf, byte_count);          /* 1. the output file */
+                    if (job_set_state_locked(srv, rec, new_state, exit_code,
+                                             sig_num, timed_out) == 0) { /* 2. journal line, then table */
+                        free(rec->output);
+                        rec->output = out_buf;
+                        out_buf = NULL;
+                        rec->output_len = byte_count;
+                        rec->truncated = (int)trunc_val;
+                        rec->worker_lost = 0;
+                        rec->worker_fd = -1;
+                        rec->worker_write_mutex = NULL;
 
-                    if (new_state == JOB_DONE)
-                        snprintf(jline, sizeof(jline), "DONE %s %d", rec->id, rec->exit_code);
-                    else if (new_state == JOB_KILLED && timed_out)
-                        snprintf(jline, sizeof(jline), "KILLED_TIMEOUT %s", rec->id);
-                    else if (new_state == JOB_KILLED && sig_num > 0)
-                        snprintf(jline, sizeof(jline), "KILLED_SIGNAL %s %d", rec->id, rec->signal_num);
-                    else if (new_state == JOB_CANCELLED)
-                        snprintf(jline, sizeof(jline), "CANCEL %s", rec->id);
-
-                    printf("server: job %s finished\n", rec->id);
-                    fflush(stdout);
+                        printf("server: job %s finished\n", rec->id);
+                        fflush(stdout);
+                    }
                 }
                 free(out_buf);
 
@@ -758,9 +919,6 @@ static void *conn_handler_thread(void *arg)
                     w->active_jobs--;
                 pthread_cond_broadcast(&srv->dispatch_cond);
                 pthread_mutex_unlock(&srv->state_mutex);
-
-                if (jline[0] != '\0')
-                    srv_log(srv, jline);
             }
 
             pthread_mutex_lock(&srv->state_mutex);
@@ -844,6 +1002,9 @@ int main(int argc, char **argv)
     pthread_mutex_init(&srv.journal_mutex, NULL);
     pthread_cond_init(&srv.dispatch_cond, NULL);
 
+    /* [DURABILITY] recovery: create out/, replay jobs.log, and only then open the journal and listen() */
+    mkdir("out", 0755);
+    recover_from_journal(&srv);               /* before journal_open and before listen() */
     srv.journal_fd = journal_open("jobs.log");
     if (srv.journal_fd < 0)
         return 1;
