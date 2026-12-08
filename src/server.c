@@ -304,10 +304,12 @@ static void save_output(const char *id, const char *data, size_t len)
     char path[64];
     int fd;
 
-    if (data == NULL || len == 0)
-        return;
     mkdir("out", 0755);                      /* "already exists" is fine */
     snprintf(path, sizeof(path), "out/%s.txt", id);
+    if (data == NULL || len == 0) {
+        unlink(path);                        /* no output: remove an old file with this id */
+        return;
+    }
     fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) {
         fprintf(stderr, "server: cannot write %s\n", path);
