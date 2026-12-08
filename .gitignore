@@ -4,3 +4,7 @@
 *.o
 jobs.log
 out
+job.log
+out/
+server.out
+worker.out
