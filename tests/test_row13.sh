@@ -1,66 +1,48 @@
 #!/bin/bash
 # Row 13 of Details 2: kill -9 the server in the middle of a job, start it again.
-# Run from the repo root after `make`:   bash test_row13.sh
-# Uses port 5000 and team 1 (ids T1-1, T1-2, ...). Deletes jobs.log and out/ first.
+# Run from anywhere after `make`:   bash tests/test_row13.sh
+# Uses the server/worker from common.sh (PORT=... TEAM=... to override).
+# The server runs in a temporary folder, so your repo's jobs.log/out/ are untouched.
+# KEEP=1 keeps that folder (jobs.log, server.log, worker.log) after the run.
 
-C="./client 127.0.0.1 5000"
-FAIL=0
+. "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
-check() {   # check <name> <got> <expected>
-    if [ "$2" = "$3" ]; then
-        echo "PASS  $1"
-    else
-        echo "FAIL  $1   got='$2'   expected='$3'"
-        FAIL=1
-    fi
-}
+row 13 "kill -9 the server in the middle of a job, start it again"
 
-cleanup() {
-    kill -9 $SRV 2>/dev/null
-    kill -TERM $WRK 2>/dev/null
-    wait 2>/dev/null
-}
-trap cleanup EXIT
+start_system 1 || { fail "system did not start"; summary; exit 1; }
 
-rm -rf jobs.log out
+# A finishes before the crash, B is RUNNING at the crash, C is still QUEUED.
+A=$(c submit "echo a" 10 | head -n 1)
+wait_state "$A" 'DONE' 5 || fail "A never reached DONE before the crash" "last: '$LAST_STATUS'"
 
-./server 5000 >server.out 2>&1 &
-SRV=$!
-./worker 127.0.0.1 5000 1 >worker.out 2>&1 &
-WRK=$!
-sleep 1
-
-A=$($C submit "echo a" 10)
-sleep 2
-B=$($C submit "sleep 4" 20)
-Q=$($C submit "echo c" 10)
-sleep 1
+B=$(c submit "sleep 4" 20 | head -n 1)
+Q=$(c submit "echo c" 10 | head -n 1)
+wait_state "$B" 'RUNNING' 5 || fail "B never reached RUNNING before the crash" "last: '$LAST_STATUS'"
 
 echo "--- kill -9 the server, kill -TERM the worker, start both again ---"
-kill -9 $SRV
-kill -TERM $WRK
-wait $SRV $WRK 2>/dev/null
+kill -9 "$SERVER_PID" 2>/dev/null
+kill -TERM "$WORKER_PID" 2>/dev/null
+{ wait "$SERVER_PID" "$WORKER_PID"; } 2>/dev/null
+SERVER_PID=""; WORKER_PID=""
 
-./server 5000 >>server.out 2>&1 &
-SRV=$!
-./worker 127.0.0.1 5000 1 >>worker.out 2>&1 &
-WRK=$!
-sleep 12
+start_system 1 || { fail "system did not restart"; summary; exit 1; }
 
-check "A status"  "$($C status "$A" | head -n 1)" "$A DONE 0"
-check "B status"  "$($C status "$B" | head -n 1)" "$B DONE 0"
-check "C status"  "$($C status "$Q" | head -n 1)" "$Q DONE 0"
-check "A output"  "$($C fetch "$A" | head -n 1)"  "a"
-check "C output"  "$($C fetch "$Q" | head -n 1)"  "c"
-check "D id continues" "$($C submit "echo d" 10 | head -n 1)" "T1-4"
+# B has to run again from scratch (~4 s) and C after it: allow plenty of time.
+for id in "$A" "$B" "$Q"; do
+    wait_state "$id" '^[^ ]+ DONE' 20
+done
 
+check "A status" "$(c status "$A" | head -n 1)" "$A DONE 0"
+check "B status" "$(c status "$B" | head -n 1)" "$B DONE 0"
+check "C status" "$(c status "$Q" | head -n 1)" "$Q DONE 0"
+check "A output" "$(c fetch "$A" | head -n 1)" "a"
+check "C output" "$(c fetch "$Q" | head -n 1)" "c"
+check "D id continues" "$(c submit "echo d" 10 | head -n 1)" "T${TEAM}-4"
+
+echo
 echo "--- jobs.log ---"
-cat jobs.log
+cat "$WORKDIR/jobs.log"
 echo "--- out/ ---"
-ls out
+ls "$WORKDIR/out"
 
-[ $FAIL -eq 0 ] && echo "ALL PASS" || echo "SOME FAILED"
-exit $FAIL
-
-[ $FAIL -eq 0 ] && echo "ALL PASS" || echo "SOME FAILED"
-exit $FAIL
+summary
