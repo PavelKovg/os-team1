@@ -35,12 +35,22 @@
  *   - load_output()           reads out/<id>.txt back after a restart
  *   - recover_from_journal()  replay of jobs.log at start (before listen)
  *   - handle_submit()         SUBMIT line written before the id is sent
- *   - handle_cancel()         CANCEL line written before the change
+ *   - handle_cancel()         "STATE <id> CANCELLED" written before the change
  *   - worker REPORT handling  output file, then journal line, then table
  *   - dispatcher / lost jobs  state changes go through job_set_state_locked
  *   - worker registration     OK|READY is sent before the worker is registered
  *   - main()                  mkdir out/, replay, then journal_open
  * Removed: srv_log() and remove_record_locked() (no longer needed).
+ *
+ * jobs.log: one line per change, only ever added at the end:
+ *     SUBMIT <id> <timeout> <priority> <command>      job accepted
+ *     STATE <id> RUNNING                              job handed to a worker
+ *     STATE <id> DONE <exit code>                     job ended by itself
+ *     STATE <id> KILLED TIMEOUT                       killed: time limit
+ *     STATE <id> KILLED SIGNAL <n>                    killed by signal n
+ *     STATE <id> CANCELLED                            cancelled by a client
+ * A job lost together with its worker is NOT written: after a server
+ * restart it is simply QUEUED again.
  * ==================================================================== */
 
 typedef enum {
@@ -276,16 +286,18 @@ static int job_set_state_locked(ServerState *srv, JobRecord *rec, JobState st,
     char line[JOURNAL_LINE];
 
     line[0] = '\0';
-    if (st == JOB_DONE)
-        snprintf(line, sizeof(line), "DONE %s %d", rec->id, exit_code);
+    if (st == JOB_RUNNING)
+        snprintf(line, sizeof(line), "STATE %s RUNNING", rec->id);
+    else if (st == JOB_DONE)
+        snprintf(line, sizeof(line), "STATE %s DONE %d", rec->id, exit_code);
     else if (st == JOB_KILLED && timed_out)
-        snprintf(line, sizeof(line), "KILLED_TIMEOUT %s", rec->id);
+        snprintf(line, sizeof(line), "STATE %s KILLED TIMEOUT", rec->id);
     else if (st == JOB_KILLED && sig_num > 0)
-        snprintf(line, sizeof(line), "KILLED_SIGNAL %s %d", rec->id, sig_num);
+        snprintf(line, sizeof(line), "STATE %s KILLED SIGNAL %d", rec->id, sig_num);
     else if (st == JOB_CANCELLED)
-        snprintf(line, sizeof(line), "CANCEL %s", rec->id);
-    /* QUEUED, RUNNING and "lost with its worker" are not journalled: after
-     * a restart such a job is simply QUEUED again. */
+        snprintf(line, sizeof(line), "STATE %s CANCELLED", rec->id);
+    /* "Lost together with its worker" (and "could not be sent") are not
+     * journalled: after a server restart such a job is QUEUED again. */
 
     if (line[0] != '\0' && journal_append(srv->journal_fd, line) != 0)
         return -1;
@@ -362,19 +374,24 @@ static void load_output(JobRecord *rec)
 /* [DURABILITY] At start, BEFORE the journal is opened for adding and before listen():
  * read jobs.log from the top and repeat every line. Nothing is written to
  * the journal here (replay only changes the table). A line that is not
- * understood is skipped. A job that was RUNNING has no later line, so it
- * is QUEUED again, as the assignment asks. */
+ * understood is skipped. A job whose last line is "RUNNING" had no final
+ * line, so after the replay it goes back to QUEUED, as the assignment asks. */
+
+/* what the replay found; main() prints it right AFTER the "listening" line */
+static int g_recovered_jobs, g_recovered_final, g_recovered_queued;
+
 static void recover_from_journal(ServerState *srv)
 {
     char line[JOURNAL_LINE];
     int r = journal_read_open("jobs.log");   /* -1 = no journal yet: fine */
+    int n_jobs = 0, n_final = 0, n_queued = 0;
 
     while (journal_next(r, line, sizeof(line)) == 1) {
         char kind[32], id[32];
-        int a = 0;
 
         if (sscanf(line, "%31s %31s", kind, id) != 2)
-            continue;
+            continue;                        /* a line we do not understand is skipped */
+
         if (strcmp(kind, "SUBMIT") == 0) {
             int timeout, prio, team, num, off = 0;
             JobRecord *rec;
@@ -410,37 +427,51 @@ static void recover_from_journal(ServerState *srv)
             /* new ids continue after the old ones: an id is never issued twice */
             if (team == srv->team_num && num >= srv->next_job_num)
                 srv->next_job_num = num + 1;
-        } else {
+        } else if (strcmp(kind, "STATE") == 0) {
+            char what[16] = "", w1[16] = "", w2[16] = "";
             JobRecord *rec = find_record_locked(srv, id);
+            int n = sscanf(line, "STATE %*s %15s %15s %15s", what, w1, w2);
 
-            if (rec == NULL)
+            if (rec == NULL || n < 1)
                 continue;
-            if (strcmp(kind, "DONE") == 0 && sscanf(line, "DONE %*s %d", &a) == 1) {
+            if (strcmp(what, "RUNNING") == 0) {
+                rec->state = JOB_RUNNING;    /* it stays in the scheduler queue: see below */
+                continue;
+            } else if (strcmp(what, "DONE") == 0 && n >= 2) {
                 rec->state = JOB_DONE;
-                rec->exit_code = a;
-            } else if (strcmp(kind, "KILLED_TIMEOUT") == 0) {
+                rec->exit_code = atoi(w1);
+            } else if (strcmp(what, "KILLED") == 0 && n >= 2 && strcmp(w1, "TIMEOUT") == 0) {
                 rec->state = JOB_KILLED;
                 rec->timed_out = 1;
                 rec->exit_code = 124;
-            } else if (strcmp(kind, "KILLED_SIGNAL") == 0 &&
-                       sscanf(line, "KILLED_SIGNAL %*s %d", &a) == 1) {
+            } else if (strcmp(what, "KILLED") == 0 && n >= 3 && strcmp(w1, "SIGNAL") == 0) {
                 rec->state = JOB_KILLED;
-                rec->signal_num = a;
-                rec->exit_code = 128 + a;
-            } else if (strcmp(kind, "CANCEL") == 0) {
+                rec->signal_num = atoi(w2);
+                rec->exit_code = 128 + rec->signal_num;
+            } else if (strcmp(what, "CANCELLED") == 0) {
                 rec->state = JOB_CANCELLED;
             } else {
                 continue;
             }
-            free(scheduler_cancel(&srv->sched, id));   /* it no longer waits */
+            free(scheduler_cancel(&srv->sched, id));   /* a finished job no longer waits */
         }
     }
     journal_read_close(r);
 
     for (JobRecord *rec = srv->records; rec != NULL; rec = rec->next) {
-        if (is_final_state(rec->state))
+        n_jobs++;
+        if (rec->state == JOB_RUNNING)
+            rec->state = JOB_QUEUED;         /* RUNNING goes back to QUEUED */
+        if (rec->state == JOB_QUEUED) {
+            n_queued++;
+        } else if (is_final_state(rec->state)) {
+            n_final++;
             load_output(rec);
+        }
     }
+    g_recovered_jobs = n_jobs;
+    g_recovered_final = n_final;
+    g_recovered_queued = n_queued;
 }
 
 static void mark_worker_jobs_lost_locked(ServerState *srv, WorkerConn *w)
@@ -512,10 +543,27 @@ static void *dispatcher_thread(void *arg)
             pthread_mutex_unlock(&srv->state_mutex);
             continue;
         }
-
-        /* [DURABILITY] was: rec->state = JOB_RUNNING;  RUNNING is not journalled on purpose:
-         * after a restart this job is QUEUED again and runs from the start. */
-        job_set_state_locked(srv, rec, JOB_RUNNING, 0, 0, 0);
+        
+        
+        /* [DURABILITY] write first: "STATE <id> RUNNING" is journalled before the job is sent.
+         * After a restart a job that was RUNNING is QUEUED again (see recover_from_journal). */
+        if (job_set_state_locked(srv, rec, JOB_RUNNING, 0, 0, 0) != 0) {
+            /* the line could not be written: do not start the job, put it back in the queue */
+            Job *again = calloc(1, sizeof(*again));
+            if (again != NULL) {
+                snprintf(again->id, sizeof(again->id), "%s", rec->id);
+                again->timeout = rec->timeout;
+                again->priority = rec->priority;
+                snprintf(again->command, sizeof(again->command), "%s", rec->command);
+                if (scheduler_add(&srv->sched, again) != 0)
+                    free(again);
+            }
+            pthread_mutex_unlock(&srv->state_mutex);
+            struct timespec pause_for = {0, 200000000L};   /* do not spin while the disk is failing */
+            nanosleep(&pause_for, NULL);
+            continue;
+        }
+        
         rec->worker_fd = worker->fd;
         rec->worker_write_mutex = &worker->write_mutex;
         worker->active_jobs++;
@@ -1034,6 +1082,9 @@ int main(int argc, char **argv)
     pthread_detach(disp_tid);
 
     printf("server: listening on port %d\n", port);
+    if (g_recovered_jobs > 0)
+        printf("server: recovered %d job(s) from jobs.log: %d finished, %d waiting again\n",
+               g_recovered_jobs, g_recovered_final, g_recovered_queued);
     fflush(stdout);
 
     while (srv.running) {
