@@ -450,8 +450,21 @@ int main(int argc, char **argv)
     sa.sa_flags = SA_RESTART;
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
+	
+	/* the server may still be starting (or restarting): try for about 5 seconds */
+    int fd = -1;
+    for (int attempt = 0; attempt < 25; attempt++) {
+        char wake;
+        struct timespec pause_for = {0, 200000000L};
 
-    int fd = connect_tcp(argv[1], argv[2]);
+        fd = connect_tcp(argv[1], argv[2]);
+        if (fd >= 0)
+            break;
+        if (read(selfpipe[0], &wake, 1) == 1)   /* SIGTERM or SIGINT while waiting: give up */
+            break;
+        nanosleep(&pause_for, NULL);
+    }
+	
     if (fd < 0) {
         fprintf(stderr, "worker: cannot connect to %s:%s\n", argv[1], argv[2]);
         return 3;
